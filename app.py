@@ -9,6 +9,8 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, ValidationError
 
+from workflows import soap_draft, TimedShiftRequest, timed_replacements
+
 load_dotenv()
 app = FastAPI(title="Med-Guru | Clinical & Staffing", version="0.1.0")
 
@@ -86,6 +88,7 @@ def review_note(data: ReviewRequest):
     return {"provider": provider,
             "model": os.getenv("LM_STUDIO_MODEL" if provider == "lm_studio" else "ANTHROPIC_MODEL"),
             "source_note": data.draft, "suggestions": suggestions,
+            "soap_draft": soap_draft(data.draft),
             "status": "pending_clinician_review",
             "warning": "Source matching does not establish clinical correctness. Independently verify every suggestion."}
 
@@ -173,10 +176,14 @@ def create_review(data: DemoRun):
             model = MedicineRequest.model_validate(data.payload)
             result = validate_medicine(model)
         else:
-            model = ShiftRequest.model_validate(data.payload)
-            if len({s.staff_id for s in model.candidates}) != len(model.candidates):
-                raise HTTPException(422, "Duplicate staff identifiers")
-            result = replacements(model)
+            if "shift" in data.payload:
+                model = TimedShiftRequest.model_validate(data.payload)
+                result = timed_replacements(model)
+            else:
+                model = ShiftRequest.model_validate(data.payload)
+                if len({s.staff_id for s in model.candidates}) != len(model.candidates):
+                    raise HTTPException(422, "Duplicate staff identifiers")
+                result = replacements(model)
     except ValidationError:
         raise HTTPException(422, "Invalid fictional workflow input")
     record_id = str(uuid4())
@@ -231,3 +238,15 @@ def decide(record_id: str, data: DemoDecision):
         if cursor.rowcount != 1:
             raise HTTPException(409, "Decision already recorded")
     return {"id": record_id, "status": status, "warning": "Simulated decision only; no hospital action taken"}
+
+@app.post("/staffing/timed-replacements")
+def timed_shift_replacements(data: TimedShiftRequest):
+    return timed_replacements(data)
+
+class SoapRequest(BaseModel):
+    fictional_data: Literal[True]
+    source: str = Field(min_length=1, max_length=12000)
+
+@app.post("/clinical/soap-draft")
+def draft_soap(data: SoapRequest):
+    return soap_draft(data.source)

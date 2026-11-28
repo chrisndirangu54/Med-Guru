@@ -49,4 +49,12 @@ Open the dashboard and select a workflow. Each contains a fictional example; con
 
 Run automated tests with `python -m pytest -q`. AI calls are mocked in tests; live LM Studio and Claude require separate validation.
 
-The dashboard uses plain HTML, CSS and JavaScript served by FastAPI to keep setup dependency-light. It does not yet include voice transcription, automatic SOAP drafting, real attachment verification or an authenticated multi-user workflow.
+The dashboard uses plain HTML, CSS and JavaScript served by FastAPI to keep setup dependency-light. It does not yet include voice transcription, real attachment verification or an authenticated multi-user workflow.
+
+### Source-preserving SOAP and timed rota
+
+The clinical dashboard extracts explicitly labelled S/O/A/P lines verbatim, leaves unlabelled lines visible for clinician classification, and shows missing sections rather than guessing clinical facts. This is not an automatic medical interpretation. The standalone endpoint is POST /clinical/soap-draft.
+
+The staffing dashboard now uses timezone-aware shift intervals and explicitly supplied fictional minimum rest hours. It checks full availability coverage, known schedule completeness, qualifications, overlapping assignments, and rest both before and after the requested shift. The standalone endpoint is POST /staffing/timed-replacements. The original flag-based endpoint remains available for compatibility. Eligible staff are sorted by ID, not ranked by clinical merit.
+
+The 8-hour demo policy is illustrative, not a legal or hospital staffing standard. No real shifts are assigned. 
