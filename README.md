@@ -1,60 +1,56 @@
 # Med-Guru
 
-Clinical and Staffing track | Hackathon prototype
+Clinical and Staffing track | Fictional-data hackathon prototype
 
-Med-Guru helps clinicians and duty managers reduce documentation and administrative workload. All demo records are fictional. No model may invent patient values, recommend treatment, or approve a record.
+Med-Guru assists clinical documentation, pharmacy request checks and shift coverage. MedGemma via LM Studio is primary; Claude is an explicit per-request, opt-in fallback. All results are proposals. No actual hospital action is taken and no real patient data may be used.
 
-## Architecture
+## Local setup
 
-- Local-first medical documentation advisor: MedGemma via LM Studio's OpenAI-compatible API.
-- Optional fallback: Claude through the Anthropic API, enabled explicitly for synthetic data only. The interface must identify the actual provider; Claude is not MedGemma.
-- FastAPI backend; deterministic medicine-request completeness checks and staff eligibility checks.
-- All outputs are drafts or recommendations pending clinician/duty-manager review. No automatic approval or scheduling.
-
-## Run locally
-
-1. Install Python 3.11+ and [LM Studio](https://lmstudio.ai/).
-2. Load a compatible MedGemma model in LM Studio (model weights are subject to Google's separate terms). Start the local server on port 1234. Keep it bound to loopback.
-3. Copy `.env.example` to `.env`. Set `LM_STUDIO_MODEL` to the exact identifier shown by `GET http://127.0.0.1:1234/v1/models`.
-4. Run:
+Install Python 3.11+ and LM Studio. Load a compatible MedGemma model under Google's model terms, start the local server on port 1234, and copy .env.example to .env. Set LM_STUDIO_MODEL to the exact identifier from GET http://127.0.0.1:1234/v1/models.
 
 ```sh
 python -m venv .venv
-# Activate the virtual environment for your operating system.
+# Activate your virtual environment.
 pip install -r requirements.txt
+# Optional local voice transcription (first use downloads Whisper weights):
+pip install -r requirements-whisper.txt
+python auth.py demo-clinician clinician
+python auth.py demo-pharmacy pharmacist
+python auth.py demo-rota duty_manager
+python auth.py demo-evaluator evaluator
 uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-Open http://127.0.0.1:8000 for the dashboard, or http://127.0.0.1:8000/docs for the interactive API demo. Use only invented clinical records.
+Each account requires a separately entered 12+ character password. No default credentials. Open http://127.0.0.1:8000 and sign in. Browser bearer tokens are held in memory and expire after 8 hours; logout revokes them. Account provisioning/reset revokes all sessions for that username. Swagger at /docs documents endpoints; use the login response token in Authorization: Bearer for protected requests (curl or your API client).
 
-Claude is disabled by default. To enable it, set `ALLOW_CLAUDE_FALLBACK=true`, `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL` (a model ID available to your account). A fallback request must also explicitly permit cloud processing; it may incur charges. Never commit credentials.
+Claude is disabled by default. Set ALLOW_CLAUDE_FALLBACK=true, ANTHROPIC_API_KEY and ANTHROPIC_MODEL only if needed. Each clinical request must separately opt in. It may incur charges. Never commit credentials, model weights or databases.
 
 ## Workflows
 
-- Clinical notes: structured documentation suggestions tied to verbatim source excerpts; no autonomous clinical advice. Clinicians must independently check all suggestions.
-- Medicine requests: report missing required fields and attachment references. Presence does not prove document authenticity or completeness.
-- Staffing: filter by supplied qualifications, availability, conflicts and rest eligibility. Unknown eligibility is not treated as eligible.
+- **Clinical:** upload fictional audio (local faster-whisper, 25 MiB and 10-minute limits), edit transcript, review original source and evidence, extract explicitly labelled SOAP sections and optionally classify unlabelled lines by ID. Invalid classifications leave the original text unclassified. No new clinical words are inserted by classification. Clinician verifies the note and records a simulated decision.
+- **Pharmacy:** upload a fictional PDF or UTF-8 TXT (5 MiB maximum, 50 PDF pages). Check structure and SHA-256; metadata only is retained. An upload and required fields are necessary to accept a new dashboard review. The pharmacist must inspect the original independently. No authenticity, malware or clinical-content verification is claimed.
+- **Staffing:** CP-SAT maximises coverage and then minimises peak new assignment minutes, checking qualifications, complete schedules, availability, overlap, rest before/after and between proposed shifts, and a supplied cap on new work. Uncovered shifts are explicit. The simulated acceptance endpoint rejects uncovered proposals; no real assignments. Demo rest and hour caps are illustrative.
+- **Evaluation:** evaluator enters observed manual and assisted times for fictional cases, unsupported values, missed fields and trust ratings. Summary reports medians and paired time reductions. No fabricated outcome values.
+- **Review journal:** SQLite stores fictional inputs, outputs, decisions and timestamps; authenticated reviewer name/role must match the decision. Roles restrict access to their workflow; same-role users share records in this demo.
+
+## Docker
+
+Docker does not run LM Studio itself. Copy .env.example to .env and configure the model. LM Studio must be reachable from the container (host.docker.internal); on platforms where the loopback-only listener is inaccessible, configure LM Studio to listen on an appropriate host interface, restrict access with firewall and authentication, and set DOCKER_LM_STUDIO_BASE_URL accordingly. Never expose an unauthenticated model server to the internet.
+
+```sh
+docker compose up --build -d
+docker compose exec med-guru python auth.py demo-clinician clinician
+docker compose exec med-guru python auth.py demo-pharmacy pharmacist
+docker compose exec med-guru python auth.py demo-rota duty_manager
+docker compose exec med-guru python auth.py demo-evaluator evaluator
+```
+
+Set WITH_WHISPER=true in .env and rebuild to include optional transcription dependencies. The host port is bound to loopback; named volume stores database and Whisper cache. Run docker compose down to stop; down -v destroys the fictional demo data.
+
+## Evaluation and testing
+
+Run python -m pytest -q. GitHub Actions runs regression tests; model inference and audio transcription are mocked in automated tests. Follow EVALUATION.md for real usability measurements on fictional scenarios.
 
 ## Limitations
 
-This is a local synthetic-data prototype, not a clinically validated medical device or production hospital system. The dashboard records simulated decisions and an inspectable SQLite review journal. Reviewer names and roles are self-attested and are not authentication. No decisions trigger real clinical or staffing actions. Production authentication, tamper-evident audit storage, validated clinical workflows, attachment scanning, real rota integration, and independent clinical evaluation are required before deployment. Keep the server on loopback. The local database contains demo input and output; delete med_guru.db to reset the demonstration. Public source does not grant rights to third-party model weights; hospital donation and licensing require explicit agreement.
-
-## Evaluation plan
-
-Compare manual vs assisted review time, missed documentation fields, unsupported suggestions, staffing eligibility violations and clinician acceptance. Targets are not measured results.
-
-## Demo walkthrough
-
-Open the dashboard and select a workflow. Each contains a fictional example; confirm fictional-data use before submitting. Clinical review shows exact source evidence and the actual model provider. Medicine request review blocks simulated acceptance if any required checklist field is missing. Staffing review permits selection only from eligible candidates. Record a self-attested reviewer, rationale and simulated decision; inspect the review journal afterward. The local database path can be overridden with MED_GURU_DB.
-
-Run automated tests with `python -m pytest -q`. AI calls are mocked in tests; live LM Studio and Claude require separate validation.
-
-The dashboard uses plain HTML, CSS and JavaScript served by FastAPI to keep setup dependency-light. It does not yet include voice transcription, real attachment verification or an authenticated multi-user workflow.
-
-### Source-preserving SOAP and timed rota
-
-The clinical dashboard extracts explicitly labelled S/O/A/P lines verbatim, leaves unlabelled lines visible for clinician classification, and shows missing sections rather than guessing clinical facts. This is not an automatic medical interpretation. The standalone endpoint is POST /clinical/soap-draft.
-
-The staffing dashboard now uses timezone-aware shift intervals and explicitly supplied fictional minimum rest hours. It checks full availability coverage, known schedule completeness, qualifications, overlapping assignments, and rest both before and after the requested shift. The standalone endpoint is POST /staffing/timed-replacements. The original flag-based endpoint remains available for compatibility. Eligible staff are sorted by ID, not ranked by clinical merit.
-
-The 8-hour demo policy is illustrative, not a legal or hospital staffing standard. No real shifts are assigned. 
+This is not a clinically validated system or a medical device. Authentication is a local prototype (PBKDF2 hashes, revocable bearer sessions, in-process login throttling), not a complete hospital identity system. Production requires HTTPS, network controls, stronger distributed rate limiting, account administration, record-level permissions, tamper-evident audit, backups, sandboxed malware scanning, attachment authenticity checks and independent clinical/security validation. Older simulated reviews are not evidence of verified identity; reset the database before evaluation. Public code does not grant rights to third-party model weights; confirm licensing and donation terms with the hospital.

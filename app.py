@@ -6,10 +6,18 @@ from typing import Literal
 import httpx
 from anthropic import Anthropic, APIError
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
 from pydantic import BaseModel, Field, ValidationError
 
 from workflows import soap_draft, TimedShiftRequest, timed_replacements
+from classification import CLASSIFY_PROMPT, classified_soap
+import auth
+from media import inspect_document, transcribe_audio
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+from urllib.parse import urlsplit
+import time
+from threading import Lock
 
 load_dotenv()
 app = FastAPI(title="Med-Guru | Clinical & Staffing", version="0.1.0")
@@ -20,6 +28,7 @@ class ReviewRequest(BaseModel):
     draft: str = Field(min_length=1, max_length=12000)
     fictional_data: Literal[True]
     allow_cloud_fallback: bool = False
+    classify_unstructured: bool = False
 
 class Suggestion(BaseModel):
     kind: Literal["missing", "unclear", "inconsistent"]
@@ -34,7 +43,7 @@ def check_review(raw: str, source: str) -> list[dict]:
     return [s.model_dump() for s in review.suggestions
             if s.evidence.strip() and s.evidence in source]
 
-def local_review(source: str) -> str:
+def local_review(source: str, prompt: str = PROMPT) -> str:
     model = os.getenv("LM_STUDIO_MODEL", "").strip()
     if not model:
         raise ValueError("LM_STUDIO_MODEL is not configured")
@@ -46,7 +55,7 @@ def local_review(source: str) -> str:
         response = client.post(base + "/chat/completions", headers=headers, json={
             "model": model,
             "messages": [
-                {"role": "system", "content": PROMPT},
+                {"role": "system", "content": prompt},
                 {"role": "user", "content": json.dumps({"source_note": source})}
             ],
             "temperature": 0.1, "max_tokens": 700, "stream": False
@@ -54,14 +63,14 @@ def local_review(source: str) -> str:
         response.raise_for_status()
         return response.json()["choices"][0]["message"]["content"]
 
-def claude_review(source: str) -> str:
+def claude_review(source: str, prompt: str = PROMPT) -> str:
     model = os.getenv("ANTHROPIC_MODEL", "").strip()
     key = os.getenv("ANTHROPIC_API_KEY", "").strip()
     if not model or not key:
         raise ValueError("Claude is not configured")
     with Anthropic(api_key=key, timeout=45, max_retries=0) as client:
         response = client.messages.create(
-            model=model, system=PROMPT, max_tokens=700, temperature=0.1,
+            model=model, system=prompt, max_tokens=700, temperature=0.1,
             messages=[{"role": "user", "content": json.dumps({"source_note": source})}]
         )
         return "".join(block.text for block in response.content if block.type == "text")
@@ -85,10 +94,19 @@ def review_note(data: ReviewRequest):
             provider = "claude"
         except (APIError, ValueError, TypeError, KeyError, IndexError):
             raise HTTPException(503, "Both advisors unavailable or returned invalid output.")
+    draft = soap_draft(data.draft)
+    classification_provider = None
+    classification_error = None
+    if data.classify_unstructured and draft["unclassified"]:
+        try:
+            draft, classification_provider = classify_note(data, draft)
+        except HTTPException as exc:
+            classification_error = exc.detail
     return {"provider": provider,
             "model": os.getenv("LM_STUDIO_MODEL" if provider == "lm_studio" else "ANTHROPIC_MODEL"),
             "source_note": data.draft, "suggestions": suggestions,
-            "soap_draft": soap_draft(data.draft),
+            "soap_draft": draft, "classification_provider": classification_provider,
+            "classification_error": classification_error,
             "status": "pending_clinician_review",
             "warning": "Source matching does not establish clinical correctness. Independently verify every suggestion."}
 
@@ -98,13 +116,16 @@ class MedicineRequest(BaseModel):
     requester: str | None = None
     rationale: str | None = None
     supporting_document_reference: str | None = None
+    document_id: str | None = None
 
 @app.post("/pharmacy/validate")
 def validate_medicine(data: MedicineRequest):
     # Illustrative checklist, not hospital policy.
     required = ("medicine_name", "requester", "rationale", "supporting_document_reference")
     missing = [name for name in required if not (getattr(data, name) or "").strip()]
+    document = document_metadata(data.document_id) if data.document_id else None
     return {"missing_fields": missing, "checklist_complete": not missing,
+            "document_integrity": document, "document_upload_checked": bool(document),
             "status": "pending_clinician_and_pharmacy_review",
             "warning": "Attachment reference presence only; illustrative checklist."}
 
@@ -137,7 +158,7 @@ def replacements(data: ShiftRequest):
             "warning": "Eligibility uses supplied demo flags; no real rota verification or assignment."}
 
 
-# Local-only demo review journal. Names/roles are self-attested, not authentication.
+# Local-only demo review journal. Authenticated identities are still fictional.
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -167,7 +188,8 @@ class DemoRun(BaseModel):
     payload: dict
 
 @app.post("/demo/reviews")
-def create_review(data: DemoRun):
+def create_review(data: DemoRun, request: Request):
+    require_workflow(request, data.workflow)
     try:
         if data.workflow == "clinical":
             model = ReviewRequest.model_validate(data.payload)
@@ -175,8 +197,14 @@ def create_review(data: DemoRun):
         elif data.workflow == "pharmacy":
             model = MedicineRequest.model_validate(data.payload)
             result = validate_medicine(model)
+            if not result["document_upload_checked"]:
+                result["missing_fields"].append("validated_document_upload")
+                result["checklist_complete"] = False
         else:
-            if "shift" in data.payload:
+            if "shifts" in data.payload:
+                model = RotaPlan.model_validate(data.payload)
+                result = optimize_rota(model)
+            elif "shift" in data.payload:
                 model = TimedShiftRequest.model_validate(data.payload)
                 result = timed_replacements(model)
             else:
@@ -194,9 +222,9 @@ def create_review(data: DemoRun):
     return {"id": record_id, "workflow": data.workflow, "result": result, "status": "pending"}
 
 @app.get("/demo/reviews")
-def list_reviews():
+def list_reviews(request: Request):
     with journal() as db:
-        rows = db.execute("SELECT * FROM reviews ORDER BY created DESC LIMIT 100").fetchall()
+        rows = db.execute("SELECT * FROM reviews WHERE workflow=? ORDER BY created DESC LIMIT 100", (ROLE_WORKFLOW[request.state.user["role"]],)).fetchall()
     return [{**dict(row), "payload": json.loads(row["payload"]),
              "result": json.loads(row["result"]),
              "decision": json.loads(row["decision"]) if row["decision"] else None} for row in rows]
@@ -210,28 +238,36 @@ class DemoDecision(BaseModel):
     confirmed: Literal[True]
     final_note: str | None = Field(default=None, max_length=12000)
     selected_staff_id: str | None = None
+    confirmed_assignments: bool = False
 
 @app.post("/demo/reviews/{record_id}/decision")
-def decide(record_id: str, data: DemoDecision):
+def decide(record_id: str, data: DemoDecision, request: Request):
+    user=request.state.user
+    if data.role != user["role"] or data.reviewer != user["username"]:
+        raise HTTPException(403, "Reviewer identity must match authenticated account")
     if not data.reviewer.strip() or not data.reason.strip():
         raise HTTPException(422, "Reviewer and rationale required")
     with journal() as db:
         row = db.execute("SELECT * FROM reviews WHERE id=?", (record_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Review not found")
+        role = {"clinical": "clinician", "pharmacy": "pharmacist", "staffing": "duty_manager"}[row["workflow"]]
+        if user["role"] != role:
+            raise HTTPException(403, "Incorrect demo reviewer role")
         if row["status"] != "pending":
             raise HTTPException(409, "Decision already recorded")
-        role = {"clinical": "clinician", "pharmacy": "pharmacist", "staffing": "duty_manager"}[row["workflow"]]
-        if data.role != role:
-            raise HTTPException(403, "Incorrect demo reviewer role")
         result = json.loads(row["result"])
         if data.disposition == "accept":
             if row["workflow"] == "clinical" and not (data.final_note or "").strip():
                 raise HTTPException(422, "Clinician must supply a verified final note")
             if row["workflow"] == "pharmacy" and not result["checklist_complete"]:
                 raise HTTPException(422, "Incomplete request must be returned")
-            if row["workflow"] == "staffing" and data.selected_staff_id not in {s["staff_id"] for s in result["eligible"]}:
-                raise HTTPException(422, "Select an eligible candidate")
+            if row["workflow"] == "staffing":
+                if "assignments" in result:
+                    if not data.confirmed_assignments or not result["assignments"] or result["uncovered"]:
+                        raise HTTPException(422, "Confirm a fully covered feasible proposal; return incomplete plans")
+                elif data.selected_staff_id not in {s["staff_id"] for s in result["eligible"]}:
+                    raise HTTPException(422, "Select an eligible candidate")
         status = "demo_accepted" if data.disposition == "accept" else "returned"
         cursor = db.execute("UPDATE reviews SET status=?, decision=?, decided=? WHERE id=? AND status='pending'",
                             (status, data.model_dump_json(), now(), record_id))
@@ -250,3 +286,188 @@ class SoapRequest(BaseModel):
 @app.post("/clinical/soap-draft")
 def draft_soap(data: SoapRequest):
     return soap_draft(data.source)
+
+
+ROLE_WORKFLOW = {"clinician":"clinical","pharmacist":"pharmacy","duty_manager":"staffing"}
+PREFIX_ROLES = {"/clinical/":"clinician","/pharmacy/":"pharmacist","/staffing/":"duty_manager","/evaluation/":"evaluator"}
+LOGIN_ATTEMPTS = {}
+LOGIN_LOCK = Lock()
+
+def require_workflow(request, workflow):
+    if ROLE_WORKFLOW.get(request.state.user["role"]) != workflow:
+        raise HTTPException(403,"Role cannot access this workflow")
+
+@app.middleware("http")
+async def enforce_access(request: Request, call_next):
+    path=request.url.path
+    public=path in {"/","/api","/health","/auth/login","/docs","/openapi.json","/redoc"}
+    if not public:
+        header=request.headers.get("authorization","")
+        if not header.startswith("Bearer "):
+            return JSONResponse({"detail":"Authentication required"},401)
+        user=await run_in_threadpool(auth.session,header[7:])
+        if not user:
+            return JSONResponse({"detail":"Session invalid or expired"},401)
+        request.state.user=user
+        role=next((role for prefix,role in PREFIX_ROLES.items() if path.startswith(prefix)),None)
+        if role and user["role"]!=role:
+            return JSONResponse({"detail":"Forbidden for this role"},403)
+        if path.startswith("/demo/") and user["role"] not in ROLE_WORKFLOW:
+            return JSONResponse({"detail":"Forbidden for this role"},403)
+    response=await call_next(request)
+    response.headers["Cache-Control"]="no-store"
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["X-Frame-Options"]="DENY"
+    response.headers["Referrer-Policy"]="no-referrer"
+    return response
+
+class LoginRequest(BaseModel):
+    username: str=Field(min_length=1,max_length=80)
+    password: str=Field(min_length=1,max_length=256)
+
+@app.post("/auth/login")
+def sign_in(data: LoginRequest, request: Request):
+    # Small local-demo rate limiter; production needs distributed protections.
+    ip=request.client.host if request.client else "unknown"
+    with LOGIN_LOCK:
+        now_t=time.monotonic()
+        if len(LOGIN_ATTEMPTS)>1000:
+            LOGIN_ATTEMPTS.clear()
+        attempts=[t for t in LOGIN_ATTEMPTS.get(ip,[]) if now_t-t<60]
+        if len(attempts)>=10:
+            raise HTTPException(429,"Too many login attempts; retry in one minute")
+        LOGIN_ATTEMPTS[ip]=attempts+[now_t]
+    result=auth.login(data.username,data.password)
+    if not result:
+        raise HTTPException(401,"Invalid credentials")
+    return result
+
+@app.get("/auth/me")
+def me(request: Request):
+    return request.state.user
+
+@app.post("/auth/logout")
+def sign_out(request: Request):
+    auth.revoke(request.headers["authorization"][7:])
+    return {"status":"signed_out"}
+
+@app.get("/health")
+def health():
+    return {"status":"ok"}
+
+def classify_note(data, draft):
+    lines=draft["unclassified"]
+    if len(lines)>200:
+        raise HTTPException(422,"Too many unclassified lines; split the fictional note")
+    source=json.dumps([{"id":i,"source":line} for i,line in enumerate(lines)])
+    try:
+        return classified_soap(draft,local_review(source,CLASSIFY_PROMPT)), "lm_studio"
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError):
+        if not (data.allow_cloud_fallback and os.getenv("ALLOW_CLAUDE_FALLBACK","false").lower()=="true"):
+            raise HTTPException(503,"Classification unavailable; source retained unclassified")
+        try:
+            return classified_soap(draft,claude_review(source,CLASSIFY_PROMPT)), "claude"
+        except (APIError,ValueError,TypeError,KeyError,IndexError):
+            raise HTTPException(503,"Classification unavailable; source retained unclassified")
+
+@app.post("/clinical/classify")
+def classify_endpoint(data: ReviewRequest):
+    draft=soap_draft(data.draft)
+    if not draft["unclassified"]:
+        return {"soap_draft":draft,"provider":None}
+    result,provider=classify_note(data,draft)
+    return {"soap_draft":result,"provider":provider,"status":"pending_clinician_review"}
+
+@app.post("/clinical/transcribe")
+async def transcribe(file: UploadFile=File(...), fictional_data: bool=Form(...)):
+    if fictional_data is not True:
+        raise HTTPException(422,"Fictional audio required")
+    try:
+        data=await file.read(25*1024*1024+1)
+        if len(data)>25*1024*1024 or not data:
+            raise HTTPException(413,"Audio must be 1 byte–25 MiB")
+        return await run_in_threadpool(transcribe_audio,data,Path(file.filename or "").suffix)
+    except ImportError:
+        raise HTTPException(503,"Install requirements-whisper.txt to enable local transcription")
+    except ValueError as exc:
+        raise HTTPException(422,str(exc))
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(422,"Unable to decode or transcribe audio; check local model and file")
+    finally:
+        await file.close()
+
+
+from advanced_rota import RotaPlan, optimize_rota
+from statistics import median
+
+@app.post("/staffing/optimize")
+def optimize(data: RotaPlan):
+    return optimize_rota(data)
+
+def document_table(db):
+    db.execute("CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, owner TEXT NOT NULL, metadata TEXT NOT NULL, created TEXT NOT NULL)")
+
+def document_metadata(document_id):
+    with journal() as db:
+        document_table(db)
+        row=db.execute("SELECT metadata FROM documents WHERE id=?", (document_id,)).fetchone()
+        return json.loads(row["metadata"]) if row else None
+
+@app.post("/pharmacy/documents")
+async def upload_document(request: Request, file: UploadFile=File(...), fictional_data: bool=Form(...)):
+    if fictional_data is not True:
+        raise HTTPException(422,"Fictional document required")
+    try:
+        data=await file.read(5*1024*1024+1)
+        metadata=await run_in_threadpool(inspect_document,data,file.filename or "")
+    except Exception:
+        raise HTTPException(422,"Invalid document: use a readable, unencrypted PDF or UTF-8 TXT within limits")
+    finally:
+        await file.close()
+    document_id=str(uuid4())
+    with journal() as db:
+        document_table(db)
+        db.execute("INSERT INTO documents VALUES (?,?,?,?)",(document_id,request.state.user["username"],json.dumps(metadata),now()))
+    return {"document_id":document_id,**metadata,"retention":"Metadata only; clinician/pharmacist must inspect the original separately"}
+
+class EvaluationEntry(BaseModel):
+    fictional_data: Literal[True]
+    case_id: str=Field(min_length=1,max_length=100)
+    workflow: Literal["clinical","pharmacy","staffing"]
+    manual_seconds: float=Field(gt=0,le=86400,allow_inf_nan=False)
+    assisted_seconds: float=Field(gt=0,le=86400,allow_inf_nan=False)
+    unsupported_values: int=Field(ge=0,le=10000)
+    missed_fields: int=Field(ge=0,le=10000)
+    trust_rating: int=Field(ge=1,le=5)
+    notes: str=Field(default="",max_length=2000)
+
+def evaluation_table(db):
+    db.execute("CREATE TABLE IF NOT EXISTS evaluation (id TEXT PRIMARY KEY, evaluator TEXT NOT NULL, data TEXT NOT NULL, created TEXT NOT NULL)")
+
+@app.post("/evaluation/observations")
+def record_evaluation(data: EvaluationEntry,request: Request):
+    identifier=str(uuid4())
+    with journal() as db:
+        evaluation_table(db)
+        db.execute("INSERT INTO evaluation VALUES (?,?,?,?)",(identifier,request.state.user["username"],data.model_dump_json(),now()))
+    return {"id":identifier,"status":"observation_recorded"}
+
+@app.get("/evaluation/summary")
+def evaluate_summary():
+    with journal() as db:
+        evaluation_table(db)
+        observations=[json.loads(r["data"]) for r in db.execute("SELECT data FROM evaluation ORDER BY created")]
+    groups={}
+    for group in ("clinical","pharmacy","staffing"):
+        rows=[r for r in observations if r["workflow"]==group]
+        if rows:
+            groups[group]={"n":len(rows),"median_manual_seconds":median(r["manual_seconds"] for r in rows),
+                           "median_assisted_seconds":median(r["assisted_seconds"] for r in rows),
+                           "median_paired_reduction_percent":median(100*(r["manual_seconds"]-r["assisted_seconds"])/r["manual_seconds"] for r in rows),
+                           "unsupported_values":sum(r["unsupported_values"] for r in rows),
+                           "missed_fields":sum(r["missed_fields"] for r in rows),
+                           "median_trust_rating":median(r["trust_rating"] for r in rows)}
+    return {"observations":len(observations),"by_workflow":groups,
+            "warning":"User-entered fictional-case study observations; no causal or clinical validation claim."}

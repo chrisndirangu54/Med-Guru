@@ -1,7 +1,33 @@
 from fastapi.testclient import TestClient
 import app
 
-client = TestClient(app.app)
+import pytest
+
+@pytest.fixture(autouse=True)
+def fake_sessions(monkeypatch, tmp_path):
+    monkeypatch.setenv("MED_GURU_DB", str(tmp_path / "review.db"))
+    monkeypatch.setenv("MED_GURU_AUTH_DB", str(tmp_path / "auth.db"))
+    monkeypatch.setattr(app.auth, "session", lambda token: {"username":"Demo","role":token} if token in app.auth.ROLES else None)
+
+class RoleClient:
+    def __init__(self):
+        self.raw=TestClient(app.app)
+    def post(self,path,**kw):
+        body=kw.get("json") or {}
+        role="clinician"
+        if path.startswith("/pharmacy/") or body.get("workflow")=="pharmacy":
+            role="pharmacist"
+        if path.startswith("/staffing/") or body.get("workflow")=="staffing":
+            role="duty_manager"
+        if path.endswith("/decision"):
+            role=body.get("role","clinician")
+        kw.setdefault("headers",{"Authorization":"Bearer "+role})
+        return self.raw.post(path,**kw)
+    def get(self,path,**kw):
+        kw.setdefault("headers",{"Authorization":"Bearer pharmacist"})
+        return self.raw.get(path,**kw)
+
+client=RoleClient()
 
 def test_medicine_missing():
     r = client.post("/pharmacy/validate", json={"fictional_data": True})
@@ -50,12 +76,14 @@ def test_fictional_attestation_required():
 
 def test_demo_review_lifecycle(monkeypatch, tmp_path):
     monkeypatch.setenv("MED_GURU_DB", str(tmp_path / "test.db"))
+    upload=client.post("/pharmacy/documents",files={"file":("demo.txt",b"Fictional attachment","text/plain")},data={"fictional_data":"true"})
+    assert upload.status_code==200
     r = client.post("/demo/reviews", json={"workflow":"pharmacy","payload":{
         "fictional_data":True,"medicine_name":"DEMO","requester":"DEMO","rationale":"Example",
-        "supporting_document_reference":"DEMO-FILE"}})
+        "supporting_document_reference":"DEMO-FILE","document_id":upload.json()["document_id"]}})
     assert r.status_code == 200
     rid = r.json()["id"]
-    decision = {"fictional_data":True,"reviewer":"Demo reviewer","role":"pharmacist",
+    decision = {"fictional_data":True,"reviewer":"Demo","role":"pharmacist",
                 "disposition":"accept","reason":"Checked fictional fields","confirmed":True}
     assert client.post(f"/demo/reviews/{rid}/decision", json={**decision,"role":"clinician"}).status_code == 403
     assert client.post(f"/demo/reviews/{rid}/decision", json=decision).status_code == 200
@@ -119,3 +147,61 @@ def test_timed_staffing_ineligible_decision(monkeypatch, tmp_path):
         "reason":"Checked","confirmed":True,"selected_staff_id":"B"}
     assert client.post(f"/demo/reviews/{rid}/decision", json=decision).status_code == 422
     assert client.post(f"/demo/reviews/{rid}/decision", json={**decision,"selected_staff_id":"A"}).status_code == 200
+
+
+def test_access_denied():
+    raw=TestClient(app.app)
+    assert raw.post("/clinical/soap-draft",json={"fictional_data":True,"source":"Demo"}).status_code==401
+    assert raw.post("/clinical/soap-draft",headers={"Authorization":"Bearer pharmacist"},json={"fictional_data":True,"source":"Demo"}).status_code==403
+
+def test_real_auth(monkeypatch):
+    import auth
+    auth.provision("demo","clinician","Long fictional password!")
+    assert auth.login("demo","wrong") is None
+    result=auth.login("demo","Long fictional password!")
+    assert result["role"]=="clinician"
+    auth.revoke(result["token"])
+
+def test_classification_preserves_source(monkeypatch):
+    monkeypatch.setattr(app,"local_review",lambda source,prompt: '{"labels":[{"id":0,"section":"subjective"},{"id":1,"section":"unclassified"}]}')
+    r=client.post("/clinical/classify",json={"draft":"Fictional report\nAmbiguous line","fictional_data":True})
+    assert r.status_code==200
+    assert r.json()["soap_draft"]["sections"]["subjective"]==["Fictional report"]
+    assert r.json()["soap_draft"]["unclassified"]==["Ambiguous line"]
+
+def test_invalid_classification(monkeypatch):
+    monkeypatch.setattr(app,"local_review",lambda source,prompt:'{"labels":[{"id":9,"section":"plan"}]}')
+    monkeypatch.setenv("ALLOW_CLAUDE_FALLBACK","false")
+    assert client.post("/clinical/classify",json={"draft":"Fictional report","fictional_data":True}).status_code==503
+
+def test_invalid_document():
+    r=client.post("/pharmacy/documents",files={"file":("fake.pdf",b"not a PDF","application/pdf")},data={"fictional_data":"true"})
+    assert r.status_code==422
+
+def test_audio_upload_mock(monkeypatch):
+    monkeypatch.setattr(app,"transcribe_audio",lambda data,suffix:{"transcript":"Fictional audio","status":"pending_clinician_review"})
+    r=client.post("/clinical/transcribe",files={"file":("demo.wav",b"demo","audio/wav")},data={"fictional_data":"true"})
+    assert r.status_code==200
+    assert r.json()["transcript"]=="Fictional audio"
+
+def test_multi_shift_optimizer():
+    data=timed_payload()
+    data={"fictional_data":True,"minimum_rest_hours":8,"max_new_hours_per_staff":8,
+          "shifts":[{"shift_id":"S1","required_qualification":"RN","window":data["shift"]},
+                    {"shift_id":"S2","required_qualification":"RN","window":data["shift"]}],
+          "candidates":data["candidates"]}
+    r=client.post("/staffing/optimize",json=data)
+    assert r.status_code==200
+    assert len(r.json()["assignments"])==1
+    assert len(r.json()["uncovered"])==1
+    assert r.json()["assignments"][0]["staff_id"]=="A"
+
+def test_evaluation_uses_supplied_observations():
+    raw=TestClient(app.app)
+    headers={"Authorization":"Bearer evaluator"}
+    assert raw.get("/evaluation/summary",headers=headers).json()["observations"]==0
+    r=raw.post("/evaluation/observations",headers=headers,json={"fictional_data":True,"case_id":"DEMO",
+        "workflow":"clinical","manual_seconds":100,"assisted_seconds":80,
+        "unsupported_values":0,"missed_fields":1,"trust_rating":4})
+    assert r.status_code==200
+    assert raw.get("/evaluation/summary",headers=headers).json()["by_workflow"]["clinical"]["median_paired_reduction_percent"]==20

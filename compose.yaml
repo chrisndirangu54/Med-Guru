@@ -1,0 +1,21 @@
+services:
+  med-guru:
+    build:
+      context: .
+      args:
+        WITH_WHISPER: "${WITH_WHISPER:-false}"
+    env_file: .env
+    environment:
+      LM_STUDIO_BASE_URL: "${DOCKER_LM_STUDIO_BASE_URL:-http://host.docker.internal:1234/v1}"
+      MED_GURU_DB: /data/med_guru.db
+      MED_GURU_AUTH_DB: /data/med_guru_auth.db
+      WHISPER_CACHE: /data/whisper
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - medguru-data:/data
+    restart: unless-stopped
+volumes:
+  medguru-data:
