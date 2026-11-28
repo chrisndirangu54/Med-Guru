@@ -64,7 +64,7 @@ def claude_review(source: str) -> str:
         )
         return "".join(block.text for block in response.content if block.type == "text")
 
-@app.get("/")
+@app.get("/api")
 def home():
     return {"project": "Med-Guru", "track": "Clinical and Staffing",
             "mode": "fictional-data-only", "api_docs": "/docs"}
@@ -132,3 +132,102 @@ def replacements(data: ShiftRequest):
     return {"eligible": eligible, "excluded": excluded,
             "status": "pending_duty_manager_review",
             "warning": "Eligibility uses supplied demo flags; no real rota verification or assignment."}
+
+
+# Local-only demo review journal. Names/roles are self-attested, not authentication.
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+from fastapi.responses import FileResponse
+
+@contextmanager
+def journal():
+    with sqlite3.connect(os.getenv("MED_GURU_DB", "med_guru.db"), timeout=10) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("""CREATE TABLE IF NOT EXISTS reviews (
+            id TEXT PRIMARY KEY, workflow TEXT NOT NULL, payload TEXT NOT NULL,
+            result TEXT NOT NULL, created TEXT NOT NULL, status TEXT NOT NULL,
+            decision TEXT, decided TEXT)""")
+        yield db
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+@app.get("/", include_in_schema=False)
+def dashboard():
+    return FileResponse(Path(__file__).with_name("dashboard.html"))
+
+class DemoRun(BaseModel):
+    workflow: Literal["clinical", "pharmacy", "staffing"]
+    payload: dict
+
+@app.post("/demo/reviews")
+def create_review(data: DemoRun):
+    try:
+        if data.workflow == "clinical":
+            model = ReviewRequest.model_validate(data.payload)
+            result = review_note(model)
+        elif data.workflow == "pharmacy":
+            model = MedicineRequest.model_validate(data.payload)
+            result = validate_medicine(model)
+        else:
+            model = ShiftRequest.model_validate(data.payload)
+            if len({s.staff_id for s in model.candidates}) != len(model.candidates):
+                raise HTTPException(422, "Duplicate staff identifiers")
+            result = replacements(model)
+    except ValidationError:
+        raise HTTPException(422, "Invalid fictional workflow input")
+    record_id = str(uuid4())
+    with journal() as db:
+        db.execute("INSERT INTO reviews VALUES (?,?,?,?,?,?,NULL,NULL)",
+                   (record_id, data.workflow, model.model_dump_json(), json.dumps(result),
+                    now(), "pending"))
+    return {"id": record_id, "workflow": data.workflow, "result": result, "status": "pending"}
+
+@app.get("/demo/reviews")
+def list_reviews():
+    with journal() as db:
+        rows = db.execute("SELECT * FROM reviews ORDER BY created DESC LIMIT 100").fetchall()
+    return [{**dict(row), "payload": json.loads(row["payload"]),
+             "result": json.loads(row["result"]),
+             "decision": json.loads(row["decision"]) if row["decision"] else None} for row in rows]
+
+class DemoDecision(BaseModel):
+    fictional_data: Literal[True]
+    reviewer: str = Field(min_length=1, max_length=100)
+    role: Literal["clinician", "pharmacist", "duty_manager"]
+    disposition: Literal["accept", "return"]
+    reason: str = Field(min_length=1, max_length=2000)
+    confirmed: Literal[True]
+    final_note: str | None = Field(default=None, max_length=12000)
+    selected_staff_id: str | None = None
+
+@app.post("/demo/reviews/{record_id}/decision")
+def decide(record_id: str, data: DemoDecision):
+    if not data.reviewer.strip() or not data.reason.strip():
+        raise HTTPException(422, "Reviewer and rationale required")
+    with journal() as db:
+        row = db.execute("SELECT * FROM reviews WHERE id=?", (record_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Review not found")
+        if row["status"] != "pending":
+            raise HTTPException(409, "Decision already recorded")
+        role = {"clinical": "clinician", "pharmacy": "pharmacist", "staffing": "duty_manager"}[row["workflow"]]
+        if data.role != role:
+            raise HTTPException(403, "Incorrect demo reviewer role")
+        result = json.loads(row["result"])
+        if data.disposition == "accept":
+            if row["workflow"] == "clinical" and not (data.final_note or "").strip():
+                raise HTTPException(422, "Clinician must supply a verified final note")
+            if row["workflow"] == "pharmacy" and not result["checklist_complete"]:
+                raise HTTPException(422, "Incomplete request must be returned")
+            if row["workflow"] == "staffing" and data.selected_staff_id not in {s["staff_id"] for s in result["eligible"]}:
+                raise HTTPException(422, "Select an eligible candidate")
+        status = "demo_accepted" if data.disposition == "accept" else "returned"
+        cursor = db.execute("UPDATE reviews SET status=?, decision=?, decided=? WHERE id=? AND status='pending'",
+                            (status, data.model_dump_json(), now(), record_id))
+        if cursor.rowcount != 1:
+            raise HTTPException(409, "Decision already recorded")
+    return {"id": record_id, "status": status, "warning": "Simulated decision only; no hospital action taken"}

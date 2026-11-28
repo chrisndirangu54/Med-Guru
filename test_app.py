@@ -46,3 +46,29 @@ def test_fallback(monkeypatch):
 def test_fictional_attestation_required():
     r = client.post("/clinical/review", json={"draft":"Example", "fictional_data":False})
     assert r.status_code == 422
+
+
+def test_demo_review_lifecycle(monkeypatch, tmp_path):
+    monkeypatch.setenv("MED_GURU_DB", str(tmp_path / "test.db"))
+    r = client.post("/demo/reviews", json={"workflow":"pharmacy","payload":{
+        "fictional_data":True,"medicine_name":"DEMO","requester":"DEMO","rationale":"Example",
+        "supporting_document_reference":"DEMO-FILE"}})
+    assert r.status_code == 200
+    rid = r.json()["id"]
+    decision = {"fictional_data":True,"reviewer":"Demo reviewer","role":"pharmacist",
+                "disposition":"accept","reason":"Checked fictional fields","confirmed":True}
+    assert client.post(f"/demo/reviews/{rid}/decision", json={**decision,"role":"clinician"}).status_code == 403
+    assert client.post(f"/demo/reviews/{rid}/decision", json=decision).status_code == 200
+    assert client.post(f"/demo/reviews/{rid}/decision", json=decision).status_code == 409
+    assert client.get("/demo/reviews").json()[0]["status"] == "demo_accepted"
+
+def test_incomplete_request_cannot_accept(monkeypatch, tmp_path):
+    monkeypatch.setenv("MED_GURU_DB", str(tmp_path / "test.db"))
+    r = client.post("/demo/reviews", json={"workflow":"pharmacy","payload":{"fictional_data":True}})
+    rid = r.json()["id"]
+    assert client.post(f"/demo/reviews/{rid}/decision", json={
+        "fictional_data":True,"reviewer":"Demo","role":"pharmacist","disposition":"accept",
+        "reason":"Checked","confirmed":True}).status_code == 422
+
+def test_dashboard():
+    assert "Med-Guru" in client.get("/").text
