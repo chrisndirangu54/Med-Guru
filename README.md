@@ -14,14 +14,10 @@ python -m venv .venv
 pip install -r requirements.txt
 # Optional local voice transcription (first use downloads Whisper weights):
 pip install -r requirements-whisper.txt
-python auth.py demo-clinician clinician
-python auth.py demo-pharmacy pharmacist
-python auth.py demo-rota duty_manager
-python auth.py demo-evaluator evaluator
 uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-For local demos only, ALLOW_SELF_REGISTRATION=true shows a Create account button on the sign-in page; anyone who can reach the server can then create an account with any role, so leave it false (the default) on shared machines. Registration never overwrites an existing username. Each account requires a separately entered 12+ character password. No default credentials. Open http://127.0.0.1:8000 and sign in. Browser bearer tokens are held in memory and expire after 8 hours; logout revokes them. Account provisioning/reset revokes all sessions for that username. Swagger at /docs documents endpoints; use the login response token in Authorization: Bearer for protected requests (curl or your API client).
+For a local fictional-data demo, the sample .env.example enables ALLOW_SELF_REGISTRATION=true. Copy it to .env on a fresh installation; if you already have a .env, edit that setting directly and restart the server. Open the sign-in page, click **Create account**, pick a demo role, enter a username and matching password, and confirm fictional-demo use. Successful registration signs you in immediately. The Create account button remains visible even when disabled and explains how to enable it. Anyone who can reach a registration-enabled server can select any demo role. Keep the app bound to loopback and set ALLOW_SELF_REGISTRATION=false on shared machines; the server defaults to false when the setting is omitted. With registration disabled, an operator can provision accounts using python auth.py demo-clinician clinician (or pharmacist, duty_manager, evaluator as appropriate). Registration never overwrites an existing username. Each account requires a separately entered 12+ character password. No default credentials. Open http://127.0.0.1:8000 and sign in. Browser bearer tokens are held in memory and expire after 8 hours; logout revokes them. Account provisioning/reset revokes all sessions for that username. Swagger at /docs documents endpoints; use the login response token in Authorization: Bearer for protected requests (curl or your API client).
 
 Claude is disabled by default. To enable clinical review, set ALLOW_CLAUDE=true and ANTHROPIC_API_KEY. ANTHROPIC_MODEL defaults to claude-opus-5-5 and ANTHROPIC_EFFORT to medium. Each clinical request must also tick the cloud-processing box; without both, review returns 503 and nothing is sent. Every review sends the note to Anthropic and incurs charges, so use fictional notes only. Responses use structured outputs (schema-constrained JSON) and server-side refusal fallback. The dashboard shows an estimated cost per review from list prices in app.py, which may not match your bill. Never commit credentials, model weights or databases.
 
