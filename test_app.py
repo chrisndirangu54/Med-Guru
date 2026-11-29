@@ -282,3 +282,13 @@ def test_claude_call_refusal_and_missing_key(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "")
     with pytest.raises(ValueError):
         app.claude_call("note")
+
+
+def test_create_account_entry_is_visible():
+    response=TestClient(app.app).get("/")
+    assert response.status_code==200
+    assert 'id="registerToggle"' in response.text
+    assert 'id="registerToggle" hidden' not in response.text
+    assert 'id="showRegister"' in response.text
+    assert 'id="regFiction" required' in response.text
+    assert 'ALLOW_SELF_REGISTRATION=true' in response.text
