@@ -45,11 +45,11 @@ docker compose exec med-guru python auth.py demo-rota duty_manager
 docker compose exec med-guru python auth.py demo-evaluator evaluator
 ```
 
-Set WITH_WHISPER=true in .env and rebuild to include optional transcription dependencies. The host port is bound to loopback; named volume stores database and Whisper cache. Run docker compose down to stop; down -v destroys the fictional demo data.
+The image always includes transcription: faster-whisper and the WHISPER_MODEL weights (default base, about 140 MB) are downloaded at build time, and the container runs with HF_HUB_OFFLINE=1, so transcription works without internet access. After changing WHISPER_MODEL in .env, rebuild with docker compose up --build -d. The host port is bound to loopback; the named volume stores the databases. Run docker compose down to stop; down -v destroys the fictional demo data.
 
 ## Evaluation and testing
 
-Run python -m pytest -q. GitHub Actions runs regression tests; model inference and audio transcription are mocked in automated tests. Follow EVALUATION.md for real usability measurements on fictional scenarios.
+Run python -m pytest -q. GitHub Actions runs regression tests, in which Claude and audio transcription are mocked. A second job builds the Docker image and transcribes samples/fictional_consultation_headache.wav through the real /clinical/transcribe endpoint, with Hugging Face downloads blocked, to prove production transcription works offline. Follow EVALUATION.md for real usability measurements on fictional scenarios.
 
 ## Limitations
 

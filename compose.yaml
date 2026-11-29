@@ -3,12 +3,12 @@ services:
     build:
       context: .
       args:
-        WITH_WHISPER: "${WITH_WHISPER:-false}"
+        # Must match the WHISPER_MODEL the container runs with; both come from .env.
+        WHISPER_MODEL: "${WHISPER_MODEL:-base}"
     env_file: .env
     environment:
       MED_GURU_DB: /data/med_guru.db
       MED_GURU_AUTH_DB: /data/med_guru_auth.db
-      WHISPER_CACHE: /data/whisper
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
