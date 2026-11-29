@@ -410,25 +410,64 @@ def classify_endpoint(data: ReviewRequest):
     result,provider=classify_note(data,draft)
     return {"soap_draft":result,"provider":provider,"status":"pending_clinician_review"}
 
-@app.post("/clinical/transcribe")
-async def transcribe(file: UploadFile=File(...), fictional_data: bool=Form(...)):
+# Transcription can take minutes on small CPUs, longer than proxies reliably hold a request
+# open, so it runs as an in-memory background job that the browser polls. One worker keeps
+# peak memory to a single Whisper run; jobs are lost if the process restarts.
+from concurrent.futures import ThreadPoolExecutor
+TRANSCRIBE_POOL=ThreadPoolExecutor(max_workers=1)
+TRANSCRIBE_JOBS={}
+TRANSCRIBE_LOCK=Lock()
+MAX_PENDING_TRANSCRIPTIONS=3
+JOB_RETENTION_SECONDS=3600
+
+def run_transcription(job_id, data, suffix):
+    with TRANSCRIBE_LOCK:
+        TRANSCRIBE_JOBS[job_id]["state"]="running"
+    try:
+        update={"state":"done","result":transcribe_audio(data,suffix)}
+    except ImportError:
+        update={"state":"failed","detail":"Install requirements-whisper.txt to enable local transcription"}
+    except ValueError as exc:
+        update={"state":"failed","detail":str(exc)}
+    except Exception:
+        update={"state":"failed","detail":"Unable to decode or transcribe audio; check local model and file"}
+    with TRANSCRIBE_LOCK:
+        TRANSCRIBE_JOBS[job_id].update(update,finished=time.monotonic())
+
+def job_view(job_id, job):
+    view={"job_id":job_id,"state":job["state"]}
+    if "result" in job: view["result"]=job["result"]
+    if "detail" in job: view["detail"]=job["detail"]
+    return view
+
+@app.post("/clinical/transcribe",status_code=202)
+async def transcribe(request: Request, file: UploadFile=File(...), fictional_data: bool=Form(...)):
     if fictional_data is not True:
         raise HTTPException(422,"Fictional audio required")
     try:
         data=await file.read(25*1024*1024+1)
-        if len(data)>25*1024*1024 or not data:
-            raise HTTPException(413,"Audio must be 1 byte–25 MiB")
-        return await run_in_threadpool(transcribe_audio,data,Path(file.filename or "").suffix)
-    except ImportError:
-        raise HTTPException(503,"Install requirements-whisper.txt to enable local transcription")
-    except ValueError as exc:
-        raise HTTPException(422,str(exc))
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(422,"Unable to decode or transcribe audio; check local model and file")
     finally:
         await file.close()
+    if len(data)>25*1024*1024 or not data:
+        raise HTTPException(413,"Audio must be 1 byte–25 MiB")
+    job_id=str(uuid4())
+    with TRANSCRIBE_LOCK:
+        now_t=time.monotonic()
+        for old in [k for k,j in TRANSCRIBE_JOBS.items() if j.get("finished") and now_t-j["finished"]>JOB_RETENTION_SECONDS]:
+            del TRANSCRIBE_JOBS[old]
+        if sum(j["state"] in ("queued","running") for j in TRANSCRIBE_JOBS.values())>=MAX_PENDING_TRANSCRIPTIONS:
+            raise HTTPException(429,"Transcription queue is full; retry in a few minutes")
+        TRANSCRIBE_JOBS[job_id]={"owner":request.state.user["username"],"state":"queued"}
+    TRANSCRIBE_POOL.submit(run_transcription,job_id,data,Path(file.filename or "").suffix)
+    return {"job_id":job_id,"state":"queued"}
+
+@app.get("/clinical/transcribe/{job_id}")
+def transcription_status(job_id: str, request: Request):
+    with TRANSCRIBE_LOCK:
+        job=TRANSCRIBE_JOBS.get(job_id)
+        if not job or job["owner"]!=request.state.user["username"]:
+            raise HTTPException(404,"Transcription job not found; the server may have restarted. Upload the audio again.")
+        return job_view(job_id,job)
 
 
 from advanced_rota import RotaPlan, optimize_rota

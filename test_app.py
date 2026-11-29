@@ -1,4 +1,5 @@
 import json
+import time
 from fastapi.testclient import TestClient
 import app
 
@@ -190,11 +191,42 @@ def test_invalid_document():
     r=client.post("/pharmacy/documents",files={"file":("fake.pdf",b"not a PDF","application/pdf")},data={"fictional_data":"true"})
     assert r.status_code==422
 
+def poll_transcription(job_id, headers=None, seconds=10):
+    deadline=time.monotonic()+seconds
+    while True:
+        r=client.raw.get(f"/clinical/transcribe/{job_id}",headers=headers or {"Authorization":"Bearer clinician"})
+        if r.status_code!=200 or r.json()["state"] not in ("queued","running") or time.monotonic()>deadline:
+            return r
+        time.sleep(0.02)
+
 def test_audio_upload_mock(monkeypatch):
     monkeypatch.setattr(app,"transcribe_audio",lambda data,suffix:{"transcript":"Fictional audio","status":"pending_clinician_review"})
     r=client.post("/clinical/transcribe",files={"file":("demo.wav",b"demo","audio/wav")},data={"fictional_data":"true"})
-    assert r.status_code==200
-    assert r.json()["transcript"]=="Fictional audio"
+    assert r.status_code==202
+    assert r.json()["state"] in ("queued","running")
+    r=poll_transcription(r.json()["job_id"])
+    assert r.status_code==200 and r.json()["state"]=="done"
+    assert r.json()["result"]["transcript"]=="Fictional audio"
+
+def test_audio_transcription_failure_is_reported(monkeypatch):
+    def bad(data,suffix):
+        raise ValueError("Audio is empty")
+    monkeypatch.setattr(app,"transcribe_audio",bad)
+    r=client.post("/clinical/transcribe",files={"file":("demo.wav",b"demo","audio/wav")},data={"fictional_data":"true"})
+    r=poll_transcription(r.json()["job_id"])
+    assert r.json()=={"job_id":r.json()["job_id"],"state":"failed","detail":"Audio is empty"}
+
+def test_transcription_job_is_private(monkeypatch):
+    monkeypatch.setattr(app,"transcribe_audio",lambda data,suffix:{"transcript":"Fictional audio"})
+    job=client.post("/clinical/transcribe",files={"file":("demo.wav",b"demo","audio/wav")},data={"fictional_data":"true"}).json()["job_id"]
+    poll_transcription(job)
+    monkeypatch.setattr(app.auth,"session",lambda token:{"username":"Other","role":"clinician"})
+    assert client.raw.get(f"/clinical/transcribe/{job}",headers={"Authorization":"Bearer x"}).status_code==404
+    assert client.raw.get("/clinical/transcribe/unknown",headers={"Authorization":"Bearer x"}).status_code==404
+
+def test_transcription_rejects_empty_upload():
+    r=client.post("/clinical/transcribe",files={"file":("demo.wav",b"","audio/wav")},data={"fictional_data":"true"})
+    assert r.status_code==413
 
 def test_multi_shift_optimizer():
     data=timed_payload()

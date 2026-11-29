@@ -36,13 +36,21 @@ jobs:
           TOKEN=$(curl -fsS -X POST http://127.0.0.1:8000/auth/login -H 'Content-Type: application/json' \
             -d '{"username":"ci-clinician","password":"ci-only fictional password"}' \
             | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
-          curl -fsS --max-time 600 -X POST http://127.0.0.1:8000/clinical/transcribe \
+          JOB=$(curl -fsS -X POST http://127.0.0.1:8000/clinical/transcribe \
             -H "Authorization: Bearer $TOKEN" \
             -F "file=@samples/fictional_consultation_headache.wav;type=audio/wav" \
-            --form-string "fictional_data=true" -o result.json
+            --form-string "fictional_data=true" \
+            | python3 -c "import sys,json; print(json.load(sys.stdin)['job_id'])")
+          for i in $(seq 1 200); do
+            curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/clinical/transcribe/$JOB -o result.json
+            grep -q '"state":"\(queued\|running\)"' result.json || break
+            sleep 3
+          done
           python3 - <<'EOF'
           import json
-          r = json.load(open("result.json"))
+          job = json.load(open("result.json"))
+          assert job["state"] == "done", job
+          r = job["result"]
           text = r["transcript"].lower()
           print(text)
           assert r["status"] == "pending_clinician_review", r
