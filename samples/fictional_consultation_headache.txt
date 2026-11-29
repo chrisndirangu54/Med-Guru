@@ -1,0 +1,19 @@
+﻿FICTIONAL - for Med-Guru testing only. No real patient.
+
+Clinician: Good morning. I'm Doctor Amani. This is a fictional consultation for testing. What brings you in today?
+Patient: Morning, doctor. I've had a headache for about three days now. It's mostly at the front of my head.
+Clinician: I'm sorry to hear that. How would you rate the pain, from one to ten?
+Patient: Around six. It gets worse in the afternoon, especially when I'm at the computer.
+Clinician: Any nausea, vomiting, or changes in your vision?
+Patient: No vomiting. Maybe a little blurry vision in the evenings, but I'm not sure.
+Clinician: Have you taken anything for it?
+Patient: Just some painkillers I had at home. I don't remember the name.
+Clinician: Okay. Any fever, or neck stiffness?
+Patient: No fever. No stiff neck.
+Clinician: Any allergies to medicines?
+Patient: Not that I know of.
+Clinician: Let me examine you. Your temperature is thirty six point eight. I checked your blood pressure, and it is slightly raised. Your neck moves freely, and there are no obvious problems on the neurological exam.
+Clinician: My impression is that this is likely a tension type headache, possibly made worse by screen time. I'll prescribe something for the pain, and I'd like you to take regular screen breaks and drink more water.
+Patient: How often should I take the medicine?
+Clinician: Twice a day, after meals, for five days. If the headache gets much worse, or you develop vomiting or a stiff neck, come back immediately. Otherwise, we'll review you in two weeks and recheck your blood pressure.
+Patient: Thank you, doctor.
