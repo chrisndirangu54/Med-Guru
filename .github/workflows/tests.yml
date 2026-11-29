@@ -17,3 +17,38 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements.txt
       - run: python -m pytest -q
+
+  production-transcription:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production image
+        run: docker build -t med-guru:ci .
+      - name: Start container with Hugging Face downloads blocked
+        run: |
+          docker run -d --name med-guru -p 127.0.0.1:8000:8000 -e HF_ENDPOINT=http://127.0.0.1:9 med-guru:ci
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/health && exit 0; sleep 2; done
+          exit 1
+      - name: Transcribe the fictional sample through the API
+        run: |
+          docker exec med-guru python -c "import auth; auth.provision('ci-clinician','clinician','ci-only fictional password')"
+          TOKEN=$(curl -fsS -X POST http://127.0.0.1:8000/auth/login -H 'Content-Type: application/json' \
+            -d '{"username":"ci-clinician","password":"ci-only fictional password"}' \
+            | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
+          curl -fsS --max-time 600 -X POST http://127.0.0.1:8000/clinical/transcribe \
+            -H "Authorization: Bearer $TOKEN" \
+            -F "file=@samples/fictional_consultation_headache.wav;type=audio/wav" \
+            --form-string "fictional_data=true" -o result.json
+          python3 - <<'EOF'
+          import json
+          r = json.load(open("result.json"))
+          text = r["transcript"].lower()
+          print(text)
+          assert r["status"] == "pending_clinician_review", r
+          for phrase in ("headache", "blood pressure", "two weeks"):
+              assert phrase in text, f"transcript is missing {phrase!r}"
+          EOF
+      - name: Container logs
+        if: failure()
+        run: docker logs med-guru
