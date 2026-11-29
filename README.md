@@ -33,6 +33,12 @@ Claude is disabled by default. Set ALLOW_CLAUDE_FALLBACK=true, ANTHROPIC_API_KEY
 - **Evaluation:** evaluator enters observed manual and assisted times for fictional cases, unsupported values, missed fields and trust ratings. Summary reports medians and paired time reductions. No fabricated outcome values.
 - **Review journal:** SQLite stores fictional inputs, outputs, decisions and timestamps; authenticated reviewer name/role must match the decision. Roles restrict access to their workflow; same-role users share records in this demo.
 
+## MedGemma vs Claude comparison
+
+Clinicians can run the same fictional note through MedGemma (local) and Claude (cloud) side by side with **Compare MedGemma vs Claude**. Both run concurrently; the result shows each model's time, JSON validity, suggestions returned, suggestions whose quoted evidence was verified in the note, suggestions dropped for unverifiable quotes, tokens, estimated Claude cost, and where the two agree. Every run is stored; **Comparison summary** aggregates them (success rate, median time, mean verified suggestions, total cost, median quote overlap).
+
+Enable with ALLOW_CLAUDE_COMPARISON=true and ANTHROPIC_API_KEY. ANTHROPIC_MODEL defaults to claude-opus-5-5 and ANTHROPIC_EFFORT to medium. Each run needs a separate per-request cost confirmation and sends the note to Anthropic, so use fictional notes only. Claude responses use structured outputs (schema-constrained JSON) and server-side refusal fallback. Cost estimates use list prices in app.py and may not match your bill.
+
 ## Docker
 
 Docker does not run LM Studio itself. Copy .env.example to .env and configure the model. LM Studio must be reachable from the container (host.docker.internal); on platforms where the loopback-only listener is inaccessible, configure LM Studio to listen on an appropriate host interface, restrict access with firewall and authentication, and set DOCKER_LM_STUDIO_BASE_URL accordingly. Never expose an unauthenticated model server to the internet.

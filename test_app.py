@@ -1,3 +1,4 @@
+import json
 from fastapi.testclient import TestClient
 import app
 
@@ -233,3 +234,88 @@ def test_strip_code_fence():
     assert app.strip_code_fence('```json\n' + raw + '\n```') == raw
     assert app.strip_code_fence('```\n' + raw + '\n```') == raw
     assert app.check_review(app.strip_code_fence('```json\n{"suggestions":[]}\n```'), "x") == []
+
+class _FakeBlock:
+    def __init__(self, text): self.type = "text"; self.text = text
+
+class _FakeUsage:
+    input_tokens = 1000; output_tokens = 500
+
+class _FakeResponse:
+    def __init__(self, text, stop_reason="end_turn", model="claude-opus-5-5"):
+        self.content = [_FakeBlock(text)]; self.stop_reason = stop_reason; self.model = model; self.usage = _FakeUsage()
+
+def _fake_anthropic(monkeypatch, response, sent):
+    class FakeClient:
+        def __init__(self, **kw): sent["client"] = kw
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        class beta:
+            class messages:
+                @staticmethod
+                def create(**kw): sent["request"] = kw; return response
+    monkeypatch.setattr(app, "Anthropic", FakeClient)
+
+def test_claude_call_request_shape(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
+    sent = {}
+    _fake_anthropic(monkeypatch, _FakeResponse('{"suggestions":[]}'), sent)
+    text, meta = app.claude_call("note")
+    req = sent["request"]
+    assert req["model"] == "claude-opus-5-5"
+    assert "temperature" not in req and "thinking" not in req
+    assert req["output_config"]["format"]["schema"] == app.REVIEW_SCHEMA
+    assert req["fallbacks"] == "default" and req["betas"] == ["server-side-fallback-2026-07-01"]
+    assert text == '{"suggestions":[]}'
+    assert meta["cost_usd"] == round((1000*4 + 500*20)/1e6, 6)
+
+def test_claude_call_refusal_and_missing_key(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    _fake_anthropic(monkeypatch, _FakeResponse("", stop_reason="refusal"), {})
+    with pytest.raises(ValueError):
+        app.claude_call("note")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    with pytest.raises(ValueError):
+        app.claude_call("note")
+
+NOTE = "S: Fictional patient reports headache. P: Medication prescribed; name not recorded."
+
+def test_compare_disabled(monkeypatch):
+    monkeypatch.setenv("ALLOW_CLAUDE_COMPARISON", "false")
+    r = client.post("/clinical/compare", json={"draft": NOTE, "fictional_data": True, "confirm_cloud_cost": True})
+    assert r.status_code == 403
+
+def test_compare_requires_cost_confirmation(monkeypatch):
+    monkeypatch.setenv("ALLOW_CLAUDE_COMPARISON", "true")
+    r = client.post("/clinical/compare", json={"draft": NOTE, "fictional_data": True, "confirm_cloud_cost": False})
+    assert r.status_code == 422
+
+def test_compare_and_summary(monkeypatch):
+    monkeypatch.setenv("ALLOW_CLAUDE_COMPARISON", "true")
+    shared = {"kind": "missing", "evidence": "name not recorded", "comment": "Which medication?"}
+    fake_quote = {"kind": "unclear", "evidence": "not in the note", "comment": "?"}
+    only_claude = {"kind": "unclear", "evidence": "reports headache", "comment": "Duration?"}
+    monkeypatch.setattr(app, "local_call", lambda s: (json.dumps({"suggestions": [shared, fake_quote]}), {"model": "medgemma-4b-it", "input_tokens": 10, "output_tokens": 20, "cost_usd": 0.0}))
+    monkeypatch.setattr(app, "claude_call", lambda s: (json.dumps({"suggestions": [shared, only_claude]}), {"model": "claude-opus-5-5", "input_tokens": 10, "output_tokens": 20, "cost_usd": 0.01}))
+    r = client.post("/clinical/compare", json={"draft": NOTE, "fictional_data": True, "confirm_cloud_cost": True})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["medgemma"]["ok"] and body["claude"]["ok"]
+    assert body["medgemma"]["returned"] == 2 and body["medgemma"]["dropped_unverified"] == 1
+    assert len(body["claude"]["suggestions"]) == 2
+    assert body["agreement"] == {"same_quote": 1, "same_quote_and_kind": 1, "only_medgemma": 0, "only_claude": 1, "quote_overlap": 0.5}
+    # One model failing still records a result for the other.
+    monkeypatch.setattr(app, "claude_call", lambda s: (_ for _ in ()).throw(ValueError("Claude is not configured")))
+    body = client.post("/clinical/compare", json={"draft": NOTE, "fictional_data": True, "confirm_cloud_cost": True}).json()
+    assert body["medgemma"]["ok"] and not body["claude"]["ok"] and body["agreement"] is None
+    s = client.raw.get("/clinical/comparisons/summary", headers={"Authorization": "Bearer clinician"}).json()
+    assert s["runs"] == 2 and s["claude"]["succeeded"] == 1 and s["medgemma"]["total_dropped_unverified"] == 2
+    assert s["claude"]["total_cost_usd"] == 0.01 and s["median_quote_overlap"] == 0.5
+
+def test_compare_invalid_json(monkeypatch):
+    monkeypatch.setenv("ALLOW_CLAUDE_COMPARISON", "true")
+    monkeypatch.setattr(app, "local_call", lambda s: ("not json", {"model": "m", "input_tokens": None, "output_tokens": None, "cost_usd": 0.0}))
+    monkeypatch.setattr(app, "claude_call", lambda s: ('{"suggestions":[]}', {"model": "c", "input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0}))
+    body = client.post("/clinical/compare", json={"draft": NOTE, "fictional_data": True, "confirm_cloud_cost": True}).json()
+    assert not body["medgemma"]["ok"] and not body["medgemma"]["valid_json"] and "JSON" in body["medgemma"]["error"]
