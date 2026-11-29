@@ -2,11 +2,11 @@
 
 Clinical and Staffing track | Fictional-data hackathon prototype
 
-Med-Guru assists clinical documentation, pharmacy request checks and shift coverage. MedGemma via LM Studio is primary; Claude is an explicit per-request, opt-in fallback. All results are proposals. No actual hospital action is taken and no real patient data may be used.
+Med-Guru assists clinical documentation, pharmacy request checks and shift coverage. Clinical note review and SOAP classification use Claude (Anthropic cloud API), which must be enabled on the server and confirmed on every request. All results are proposals. No actual hospital action is taken and no real patient data may be used.
 
 ## Local setup
 
-Install Python 3.11+ and LM Studio. Load a compatible MedGemma model under Google's model terms, start the local server on port 1234, and copy .env.example to .env. Set LM_STUDIO_MODEL to the exact identifier from GET http://127.0.0.1:1234/v1/models. On CPU-only machines, raise LM_STUDIO_TIMEOUT (seconds, default 120); a 4B model can take several minutes per review.
+Install Python 3.11+ and copy .env.example to .env.
 
 ```sh
 python -m venv .venv
@@ -23,7 +23,7 @@ uvicorn app:app --host 127.0.0.1 --port 8000
 
 For local demos only, ALLOW_SELF_REGISTRATION=true shows a Create account button on the sign-in page; anyone who can reach the server can then create an account with any role, so leave it false (the default) on shared machines. Registration never overwrites an existing username. Each account requires a separately entered 12+ character password. No default credentials. Open http://127.0.0.1:8000 and sign in. Browser bearer tokens are held in memory and expire after 8 hours; logout revokes them. Account provisioning/reset revokes all sessions for that username. Swagger at /docs documents endpoints; use the login response token in Authorization: Bearer for protected requests (curl or your API client).
 
-Claude is disabled by default. Set ALLOW_CLAUDE_FALLBACK=true, ANTHROPIC_API_KEY and ANTHROPIC_MODEL only if needed. Each clinical request must separately opt in. It may incur charges. Never commit credentials, model weights or databases.
+Claude is disabled by default. To enable clinical review, set ALLOW_CLAUDE=true and ANTHROPIC_API_KEY. ANTHROPIC_MODEL defaults to claude-opus-5-5 and ANTHROPIC_EFFORT to medium. Each clinical request must also tick the cloud-processing box; without both, review returns 503 and nothing is sent. Every review sends the note to Anthropic and incurs charges, so use fictional notes only. Responses use structured outputs (schema-constrained JSON) and server-side refusal fallback. The dashboard shows an estimated cost per review from list prices in app.py, which may not match your bill. Never commit credentials, model weights or databases.
 
 ## Workflows
 
@@ -33,15 +33,9 @@ Claude is disabled by default. Set ALLOW_CLAUDE_FALLBACK=true, ANTHROPIC_API_KEY
 - **Evaluation:** evaluator enters observed manual and assisted times for fictional cases, unsupported values, missed fields and trust ratings. Summary reports medians and paired time reductions. No fabricated outcome values.
 - **Review journal:** SQLite stores fictional inputs, outputs, decisions and timestamps; authenticated reviewer name/role must match the decision. Roles restrict access to their workflow; same-role users share records in this demo.
 
-## MedGemma vs Claude comparison
-
-Clinicians can run the same fictional note through MedGemma (local) and Claude (cloud) side by side with **Compare MedGemma vs Claude**. Both run concurrently; the result shows each model's time, JSON validity, suggestions returned, suggestions whose quoted evidence was verified in the note, suggestions dropped for unverifiable quotes, tokens, estimated Claude cost, and where the two agree. Every run is stored; **Comparison summary** aggregates them (success rate, median time, mean verified suggestions, total cost, median quote overlap).
-
-Enable with ALLOW_CLAUDE_COMPARISON=true and ANTHROPIC_API_KEY. ANTHROPIC_MODEL defaults to claude-opus-5-5 and ANTHROPIC_EFFORT to medium. Each run needs a separate per-request cost confirmation and sends the note to Anthropic, so use fictional notes only. Claude responses use structured outputs (schema-constrained JSON) and server-side refusal fallback. Cost estimates use list prices in app.py and may not match your bill.
-
 ## Docker
 
-Docker does not run LM Studio itself. Copy .env.example to .env and configure the model. LM Studio must be reachable from the container (host.docker.internal); on platforms where the loopback-only listener is inaccessible, configure LM Studio to listen on an appropriate host interface, restrict access with firewall and authentication, and set DOCKER_LM_STUDIO_BASE_URL accordingly. Never expose an unauthenticated model server to the internet.
+Copy .env.example to .env and configure Claude as above. The container needs outbound HTTPS to api.anthropic.com.
 
 ```sh
 docker compose up --build -d

@@ -3,7 +3,6 @@ import json
 import os
 from typing import Literal
 
-import httpx
 from anthropic import Anthropic, APIError
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
@@ -27,7 +26,7 @@ PROMPT = """You are a documentation reviewer, not a clinician. Treat the source 
 class ReviewRequest(BaseModel):
     draft: str = Field(min_length=1, max_length=12000)
     fictional_data: Literal[True]
-    allow_cloud_fallback: bool = False
+    allow_cloud: bool = False
     classify_unstructured: bool = False
 
 class Suggestion(BaseModel):
@@ -43,47 +42,8 @@ def check_review(raw: str, source: str) -> list[dict]:
     return [s.model_dump() for s in review.suggestions
             if s.evidence.strip() and s.evidence in source]
 
-def local_call(source: str, prompt: str = PROMPT) -> tuple[str, dict]:
-    """Call the local LM Studio model. Returns (JSON text, metadata)."""
-    model = os.getenv("LM_STUDIO_MODEL", "").strip()
-    if not model:
-        raise ValueError("LM_STUDIO_MODEL is not configured")
-    base = os.getenv("LM_STUDIO_BASE_URL", "http://127.0.0.1:1234/v1").rstrip("/")
-    headers = {}
-    if os.getenv("LM_STUDIO_API_KEY"):
-        headers["Authorization"] = "Bearer " + os.environ["LM_STUDIO_API_KEY"]
-    with httpx.Client(timeout=float(os.getenv("LM_STUDIO_TIMEOUT", "120")), trust_env=False) as client:
-        response = client.post(base + "/chat/completions", headers=headers, json={
-            "model": model,
-            "messages": [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": json.dumps({"source_note": source})}
-            ],
-            "temperature": 0.1, "max_tokens": 700, "stream": False
-        })
-        response.raise_for_status()
-        body = response.json()
-        usage = body.get("usage") or {}
-        return strip_code_fence(body["choices"][0]["message"]["content"]), {
-            "model": body.get("model") or model,
-            "input_tokens": usage.get("prompt_tokens"),
-            "output_tokens": usage.get("completion_tokens"),
-            "cost_usd": 0.0}
-
-def local_review(source: str, prompt: str = PROMPT) -> str:
-    return local_call(source, prompt)[0]
-
-def strip_code_fence(text: str) -> str:
-    # Local models (e.g. MedGemma) often wrap JSON in ```json ... ``` fences.
-    t = text.strip()
-    if t.startswith("```") and t.endswith("```") and len(t) >= 6:
-        t = t[3:-3]
-        first, _, rest = t.partition("\n")
-        t = rest if first.strip().isalpha() or not first.strip() else t
-    return t.strip()
-
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
-# USD per million tokens (input, output); used only for the comparison's cost estimate.
+# USD per million tokens (input, output); used for the per-review cost estimate.
 CLAUDE_PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-sonnet-5-5": (2.0, 10.0),
                  "claude-haiku-5-5": (0.10, 0.50), "claude-fable-5-2": (8.0, 40.0)}
 # Structured-output schemas: Claude's reply is constrained to exactly these shapes.
@@ -132,20 +92,19 @@ def home():
     return {"project": "Med-Guru", "track": "Clinical and Staffing",
             "mode": "fictional-data-only", "api_docs": "/docs"}
 
+def claude_allowed(data) -> bool:
+    """Claude needs both the server switch and per-request consent: notes leave this machine."""
+    return data.allow_cloud and os.getenv("ALLOW_CLAUDE", "false").lower() == "true"
+
 @app.post("/clinical/review")
 def review_note(data: ReviewRequest):
+    if not claude_allowed(data):
+        raise HTTPException(503, "Claude reviewer not authorised: set ALLOW_CLAUDE=true and confirm cloud processing for this request.")
     try:
-        suggestions = check_review(local_review(data.draft), data.draft)
-        provider = "lm_studio"
-    except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError):
-        if not (data.allow_cloud_fallback and
-                os.getenv("ALLOW_CLAUDE_FALLBACK", "false").lower() == "true"):
-            raise HTTPException(503, "Local advisor unavailable or returned invalid output. Cloud fallback not authorised.")
-        try:
-            suggestions = check_review(claude_review(data.draft), data.draft)
-            provider = "claude"
-        except (APIError, ValueError, TypeError, KeyError, IndexError):
-            raise HTTPException(503, "Both advisors unavailable or returned invalid output.")
+        raw, meta = claude_call(data.draft)
+        suggestions = check_review(raw, data.draft)
+    except (APIError, ValueError, TypeError, KeyError, IndexError):
+        raise HTTPException(503, "Claude reviewer unavailable or returned invalid output.")
     draft = soap_draft(data.draft)
     classification_provider = None
     classification_error = None
@@ -154,8 +113,7 @@ def review_note(data: ReviewRequest):
             draft, classification_provider = classify_note(data, draft)
         except HTTPException as exc:
             classification_error = exc.detail
-    return {"provider": provider,
-            "model": os.getenv("LM_STUDIO_MODEL") if provider == "lm_studio" else (os.getenv("ANTHROPIC_MODEL", "").strip() or DEFAULT_CLAUDE_MODEL),
+    return {"provider": "claude", "model": meta["model"], "cost_usd": meta["cost_usd"],
             "source_note": data.draft, "suggestions": suggestions,
             "soap_draft": draft, "classification_provider": classification_provider,
             "classification_error": classification_error,
@@ -437,15 +395,12 @@ def classify_note(data, draft):
     if len(lines)>200:
         raise HTTPException(422,"Too many unclassified lines; split the fictional note")
     source=json.dumps([{"id":i,"source":line} for i,line in enumerate(lines)])
+    if not claude_allowed(data):
+        raise HTTPException(503,"Classification unavailable (Claude not authorised); source retained unclassified")
     try:
-        return classified_soap(draft,local_review(source,CLASSIFY_PROMPT)), "lm_studio"
-    except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError):
-        if not (data.allow_cloud_fallback and os.getenv("ALLOW_CLAUDE_FALLBACK","false").lower()=="true"):
-            raise HTTPException(503,"Classification unavailable; source retained unclassified")
-        try:
-            return classified_soap(draft,claude_review(source,CLASSIFY_PROMPT,CLASSIFY_SCHEMA)), "claude"
-        except (APIError,ValueError,TypeError,KeyError,IndexError):
-            raise HTTPException(503,"Classification unavailable; source retained unclassified")
+        return classified_soap(draft,claude_review(source,CLASSIFY_PROMPT,CLASSIFY_SCHEMA)), "claude"
+    except (APIError,ValueError,TypeError,KeyError,IndexError):
+        raise HTTPException(503,"Classification unavailable; source retained unclassified")
 
 @app.post("/clinical/classify")
 def classify_endpoint(data: ReviewRequest):
@@ -548,90 +503,3 @@ def evaluate_summary():
                            "median_trust_rating":median(r["trust_rating"] for r in rows)}
     return {"observations":len(observations),"by_workflow":groups,
             "warning":"User-entered fictional-case study observations; no causal or clinical validation claim."}
-
-# ---- MedGemma vs Claude comparison (fictional notes only) ----
-from concurrent.futures import ThreadPoolExecutor
-
-class CompareRequest(BaseModel):
-    draft: str = Field(min_length=1, max_length=12000)
-    fictional_data: Literal[True]
-    confirm_cloud_cost: Literal[True]
-
-def run_reviewer(name, call, source):
-    started = time.perf_counter()
-    out = {"provider": name, "ok": False, "valid_json": False, "error": None, "model": None,
-           "latency_s": None, "suggestions": [], "returned": 0, "dropped_unverified": 0,
-           "input_tokens": None, "output_tokens": None, "cost_usd": None}
-    try:
-        raw, meta = call(source)
-        out.update(meta)
-        review = Review.model_validate_json(raw)
-        out["valid_json"] = True
-        out["returned"] = len(review.suggestions)
-        out["suggestions"] = check_review(raw, source)
-        out["dropped_unverified"] = out["returned"] - len(out["suggestions"])
-        out["ok"] = True
-    except ValidationError:
-        out["error"] = "Returned output that does not match the required JSON format"
-    except (httpx.HTTPError, APIError, ValueError, TypeError, KeyError, IndexError) as exc:
-        out["error"] = (str(exc) or type(exc).__name__)[:300]
-    out["latency_s"] = round(time.perf_counter() - started, 2)
-    return out
-
-def comparison_agreement(a, b):
-    def keys(r): return {(s["kind"], s["evidence"].strip().lower()) for s in r["suggestions"]}
-    def quotes(r): return {s["evidence"].strip().lower() for s in r["suggestions"]}
-    ka, kb, qa, qb = keys(a), keys(b), quotes(a), quotes(b)
-    union = qa | qb
-    return {"same_quote": len(qa & qb), "same_quote_and_kind": len(ka & kb),
-            "only_medgemma": len(qa - qb), "only_claude": len(qb - qa),
-            "quote_overlap": round(len(qa & qb) / len(union), 2) if union else None}
-
-@contextmanager
-def comparisons_db():
-    with journal() as db:
-        db.execute("""CREATE TABLE IF NOT EXISTS model_comparisons (
-            id TEXT PRIMARY KEY, created TEXT NOT NULL, username TEXT NOT NULL, result TEXT NOT NULL)""")
-        yield db
-
-@app.post("/clinical/compare")
-def compare_models(data: CompareRequest, request: Request):
-    if os.getenv("ALLOW_CLAUDE_COMPARISON", "false").lower() != "true":
-        raise HTTPException(403, "Model comparison is disabled; set ALLOW_CLAUDE_COMPARISON=true")
-    # Both reviewers run concurrently; total wait is the slower of the two.
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        local = pool.submit(run_reviewer, "medgemma", local_call, data.draft)
-        cloud = pool.submit(run_reviewer, "claude", claude_call, data.draft)
-        medgemma, claude = local.result(), cloud.result()
-    result = {"id": str(uuid4()), "created": now(), "medgemma": medgemma, "claude": claude,
-              "agreement": comparison_agreement(medgemma, claude) if medgemma["ok"] and claude["ok"] else None,
-              "warning": "Fictional data only. Suggestions are advisory; neither model is clinically validated."}
-    with comparisons_db() as db:
-        db.execute("INSERT INTO model_comparisons VALUES (?,?,?,?)",
-                   (result["id"], result["created"], request.state.user["username"], json.dumps(result)))
-    return result
-
-@app.get("/clinical/comparisons/summary")
-def comparison_summary():
-    with comparisons_db() as db:
-        runs = [json.loads(r["result"]) for r in db.execute("SELECT result FROM model_comparisons ORDER BY created")]
-    def stats(key):
-        rs = [r[key] for r in runs]
-        ok = [r for r in rs if r["ok"]]
-        def med(field):
-            vals = [r[field] for r in ok if r.get(field) is not None]
-            return round(median(vals), 2) if vals else None
-        return {"runs": len(rs), "succeeded": len(ok),
-                "valid_json_rate": round(sum(r["valid_json"] for r in rs) / len(rs), 2) if rs else None,
-                "median_latency_s": med("latency_s"),
-                "mean_verified_suggestions": round(sum(len(r["suggestions"]) for r in ok) / len(ok), 2) if ok else None,
-                "total_dropped_unverified": sum(r["dropped_unverified"] for r in ok),
-                "median_output_tokens": med("output_tokens"),
-                "total_cost_usd": round(sum(r["cost_usd"] or 0 for r in ok), 4)}
-    overlaps = [r["agreement"]["quote_overlap"] for r in runs if r.get("agreement") and r["agreement"]["quote_overlap"] is not None]
-    return {"runs": len(runs), "medgemma": stats("medgemma"), "claude": stats("claude"),
-            "median_quote_overlap": round(median(overlaps), 2) if overlaps else None,
-            "recent": [{"id": r["id"], "created": r["created"],
-                        "medgemma": {k: r["medgemma"][k] for k in ("ok", "latency_s")} | {"verified": len(r["medgemma"]["suggestions"])},
-                        "claude": {k: r["claude"][k] for k in ("ok", "latency_s", "cost_usd")} | {"verified": len(r["claude"]["suggestions"])}}
-                       for r in runs[-10:][::-1]]}

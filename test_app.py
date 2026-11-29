@@ -47,28 +47,32 @@ def test_evidence_filter():
     raw = '{"suggestions":[{"kind":"unclear","evidence":"not present","comment":"Clarify?"}]}'
     assert app.check_review(raw, "Fictional note") == []
 
-def test_local_first(monkeypatch):
-    monkeypatch.setattr(app, "local_review", lambda _: '{"suggestions":[]}')
-    r = client.post("/clinical/review", json={"draft":"Fictional note", "fictional_data":True})
-    assert r.json()["provider"] == "lm_studio"
-    assert r.json()["status"] == "pending_clinician_review"
+CLAUDE_META = {"model": "claude-opus-5-5", "input_tokens": 10, "output_tokens": 20, "cost_usd": 0.0004}
 
-def test_cloud_disabled(monkeypatch):
+def test_claude_review(monkeypatch):
+    monkeypatch.setenv("ALLOW_CLAUDE", "true")
+    monkeypatch.setattr(app, "claude_call", lambda _: ('{"suggestions":[]}', CLAUDE_META))
+    r = client.post("/clinical/review", json={"draft":"Fictional note", "fictional_data":True, "allow_cloud":True})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["provider"] == "claude" and body["model"] == "claude-opus-5-5" and body["cost_usd"] == 0.0004
+    assert body["status"] == "pending_clinician_review"
+
+@pytest.mark.parametrize("server,consent", [("false", True), ("true", False), ("false", False)])
+def test_claude_requires_server_and_request_consent(monkeypatch, server, consent):
+    called = []
+    monkeypatch.setattr(app, "claude_call", lambda s: called.append(s) or ('{"suggestions":[]}', CLAUDE_META))
+    monkeypatch.setenv("ALLOW_CLAUDE", server)
+    r = client.post("/clinical/review", json={"draft":"Fictional note", "fictional_data":True, "allow_cloud":consent})
+    assert r.status_code == 503 and called == []
+
+def test_claude_unavailable(monkeypatch):
     def unavailable(_):
         raise ValueError("unavailable")
-    monkeypatch.setattr(app, "local_review", unavailable)
-    monkeypatch.setenv("ALLOW_CLAUDE_FALLBACK", "false")
-    r = client.post("/clinical/review", json={"draft":"Fictional note", "fictional_data":True, "allow_cloud_fallback":True})
+    monkeypatch.setenv("ALLOW_CLAUDE", "true")
+    monkeypatch.setattr(app, "claude_call", unavailable)
+    r = client.post("/clinical/review", json={"draft":"Fictional note", "fictional_data":True, "allow_cloud":True})
     assert r.status_code == 503
-
-def test_fallback(monkeypatch):
-    def unavailable(_):
-        raise ValueError("unavailable")
-    monkeypatch.setattr(app, "local_review", unavailable)
-    monkeypatch.setattr(app, "claude_review", lambda _: '{"suggestions":[]}')
-    monkeypatch.setenv("ALLOW_CLAUDE_FALLBACK", "true")
-    r = client.post("/clinical/review", json={"draft":"Fictional note", "fictional_data":True, "allow_cloud_fallback":True})
-    assert r.json()["provider"] == "claude"
 
 def test_fictional_attestation_required():
     r = client.post("/clinical/review", json={"draft":"Example", "fictional_data":False})
@@ -164,15 +168,22 @@ def test_real_auth(monkeypatch):
     auth.revoke(result["token"])
 
 def test_classification_preserves_source(monkeypatch):
-    monkeypatch.setattr(app,"local_review",lambda source,prompt: '{"labels":[{"id":0,"section":"subjective"},{"id":1,"section":"unclassified"}]}')
-    r=client.post("/clinical/classify",json={"draft":"Fictional report\nAmbiguous line","fictional_data":True})
+    monkeypatch.setenv("ALLOW_CLAUDE","true")
+    monkeypatch.setattr(app,"claude_review",lambda source,prompt,schema: '{"labels":[{"id":0,"section":"subjective"},{"id":1,"section":"unclassified"}]}')
+    r=client.post("/clinical/classify",json={"draft":"Fictional report\nAmbiguous line","fictional_data":True,"allow_cloud":True})
     assert r.status_code==200
+    assert r.json()["provider"]=="claude"
     assert r.json()["soap_draft"]["sections"]["subjective"]==["Fictional report"]
     assert r.json()["soap_draft"]["unclassified"]==["Ambiguous line"]
 
 def test_invalid_classification(monkeypatch):
-    monkeypatch.setattr(app,"local_review",lambda source,prompt:'{"labels":[{"id":9,"section":"plan"}]}')
-    monkeypatch.setenv("ALLOW_CLAUDE_FALLBACK","false")
+    monkeypatch.setenv("ALLOW_CLAUDE","true")
+    monkeypatch.setattr(app,"claude_review",lambda source,prompt,schema:'{"labels":[{"id":9,"section":"plan"}]}')
+    assert client.post("/clinical/classify",json={"draft":"Fictional report","fictional_data":True,"allow_cloud":True}).status_code==503
+
+def test_classification_requires_consent(monkeypatch):
+    monkeypatch.setenv("ALLOW_CLAUDE","true")
+    monkeypatch.setattr(app,"claude_review",lambda *a: pytest.fail("Claude called without consent"))
     assert client.post("/clinical/classify",json={"draft":"Fictional report","fictional_data":True}).status_code==503
 
 def test_invalid_document():
@@ -228,13 +239,6 @@ def test_register_creates_account_and_never_overwrites(monkeypatch):
     assert client.post("/auth/register", json={**body, "username":"bad name!"}).status_code == 422
     assert client.post("/auth/register", json={**body, "username":"x", "role":"admin"}).status_code == 422
 
-def test_strip_code_fence():
-    raw = '{"suggestions":[]}'
-    assert app.strip_code_fence(raw) == raw
-    assert app.strip_code_fence('```json\n' + raw + '\n```') == raw
-    assert app.strip_code_fence('```\n' + raw + '\n```') == raw
-    assert app.check_review(app.strip_code_fence('```json\n{"suggestions":[]}\n```'), "x") == []
-
 class _FakeBlock:
     def __init__(self, text): self.type = "text"; self.text = text
 
@@ -278,44 +282,3 @@ def test_claude_call_refusal_and_missing_key(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "")
     with pytest.raises(ValueError):
         app.claude_call("note")
-
-NOTE = "S: Fictional patient reports headache. P: Medication prescribed; name not recorded."
-
-def test_compare_disabled(monkeypatch):
-    monkeypatch.setenv("ALLOW_CLAUDE_COMPARISON", "false")
-    r = client.post("/clinical/compare", json={"draft": NOTE, "fictional_data": True, "confirm_cloud_cost": True})
-    assert r.status_code == 403
-
-def test_compare_requires_cost_confirmation(monkeypatch):
-    monkeypatch.setenv("ALLOW_CLAUDE_COMPARISON", "true")
-    r = client.post("/clinical/compare", json={"draft": NOTE, "fictional_data": True, "confirm_cloud_cost": False})
-    assert r.status_code == 422
-
-def test_compare_and_summary(monkeypatch):
-    monkeypatch.setenv("ALLOW_CLAUDE_COMPARISON", "true")
-    shared = {"kind": "missing", "evidence": "name not recorded", "comment": "Which medication?"}
-    fake_quote = {"kind": "unclear", "evidence": "not in the note", "comment": "?"}
-    only_claude = {"kind": "unclear", "evidence": "reports headache", "comment": "Duration?"}
-    monkeypatch.setattr(app, "local_call", lambda s: (json.dumps({"suggestions": [shared, fake_quote]}), {"model": "medgemma-4b-it", "input_tokens": 10, "output_tokens": 20, "cost_usd": 0.0}))
-    monkeypatch.setattr(app, "claude_call", lambda s: (json.dumps({"suggestions": [shared, only_claude]}), {"model": "claude-opus-5-5", "input_tokens": 10, "output_tokens": 20, "cost_usd": 0.01}))
-    r = client.post("/clinical/compare", json={"draft": NOTE, "fictional_data": True, "confirm_cloud_cost": True})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["medgemma"]["ok"] and body["claude"]["ok"]
-    assert body["medgemma"]["returned"] == 2 and body["medgemma"]["dropped_unverified"] == 1
-    assert len(body["claude"]["suggestions"]) == 2
-    assert body["agreement"] == {"same_quote": 1, "same_quote_and_kind": 1, "only_medgemma": 0, "only_claude": 1, "quote_overlap": 0.5}
-    # One model failing still records a result for the other.
-    monkeypatch.setattr(app, "claude_call", lambda s: (_ for _ in ()).throw(ValueError("Claude is not configured")))
-    body = client.post("/clinical/compare", json={"draft": NOTE, "fictional_data": True, "confirm_cloud_cost": True}).json()
-    assert body["medgemma"]["ok"] and not body["claude"]["ok"] and body["agreement"] is None
-    s = client.raw.get("/clinical/comparisons/summary", headers={"Authorization": "Bearer clinician"}).json()
-    assert s["runs"] == 2 and s["claude"]["succeeded"] == 1 and s["medgemma"]["total_dropped_unverified"] == 2
-    assert s["claude"]["total_cost_usd"] == 0.01 and s["median_quote_overlap"] == 0.5
-
-def test_compare_invalid_json(monkeypatch):
-    monkeypatch.setenv("ALLOW_CLAUDE_COMPARISON", "true")
-    monkeypatch.setattr(app, "local_call", lambda s: ("not json", {"model": "m", "input_tokens": None, "output_tokens": None, "cost_usd": 0.0}))
-    monkeypatch.setattr(app, "claude_call", lambda s: ('{"suggestions":[]}', {"model": "c", "input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0}))
-    body = client.post("/clinical/compare", json={"draft": NOTE, "fictional_data": True, "confirm_cloud_cost": True}).json()
-    assert not body["medgemma"]["ok"] and not body["medgemma"]["valid_json"] and "JSON" in body["medgemma"]["error"]
