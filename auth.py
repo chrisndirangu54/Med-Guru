@@ -39,6 +39,17 @@ def provision(username, role, password):
                    (username,role,salt,digest(password,salt)))
         db.execute("DELETE FROM sessions WHERE username=?", (username,))
 
+def register(username, role, password):
+    """Create a new account; never overwrites an existing username. Returns False if taken."""
+    if role not in ROLES or not username or len(username)>80 or not username.isascii() or not all(c.isalnum() or c in "._-" for c in username):
+        raise ValueError("Invalid username or role")
+    if len(password)<12 or len(password)>256:
+        raise ValueError("Password must contain 12–256 characters")
+    salt = secrets.token_bytes(16)
+    with closing(connection()) as db, db:
+        cur = db.execute("INSERT OR IGNORE INTO users VALUES (?,?,?,?)", (username,role,salt,digest(password,salt)))
+        return cur.rowcount == 1
+
 def login(username,password):
     if len(username)>80 or len(password)>256:
         return None

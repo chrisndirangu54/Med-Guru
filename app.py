@@ -51,7 +51,7 @@ def local_review(source: str, prompt: str = PROMPT) -> str:
     headers = {}
     if os.getenv("LM_STUDIO_API_KEY"):
         headers["Authorization"] = "Bearer " + os.environ["LM_STUDIO_API_KEY"]
-    with httpx.Client(timeout=120, trust_env=False) as client:
+    with httpx.Client(timeout=float(os.getenv("LM_STUDIO_TIMEOUT", "120")), trust_env=False) as client:
         response = client.post(base + "/chat/completions", headers=headers, json={
             "model": model,
             "messages": [
@@ -61,7 +61,16 @@ def local_review(source: str, prompt: str = PROMPT) -> str:
             "temperature": 0.1, "max_tokens": 700, "stream": False
         })
         response.raise_for_status()
-        return response.json()["choices"][0]["message"]["content"]
+        return strip_code_fence(response.json()["choices"][0]["message"]["content"])
+
+def strip_code_fence(text: str) -> str:
+    # Local models (e.g. MedGemma) often wrap JSON in ```json ... ``` fences.
+    t = text.strip()
+    if t.startswith("```") and t.endswith("```") and len(t) >= 6:
+        t = t[3:-3]
+        first, _, rest = t.partition("\n")
+        t = rest if first.strip().isalpha() or not first.strip() else t
+    return t.strip()
 
 def claude_review(source: str, prompt: str = PROMPT) -> str:
     model = os.getenv("ANTHROPIC_MODEL", "").strip()
@@ -300,7 +309,7 @@ def require_workflow(request, workflow):
 @app.middleware("http")
 async def enforce_access(request: Request, call_next):
     path=request.url.path
-    public=path in {"/","/api","/health","/auth/login","/docs","/openapi.json","/redoc"}
+    public=path in {"/","/api","/health","/auth/login","/auth/register","/auth/config","/docs","/openapi.json","/redoc"}
     if not public:
         header=request.headers.get("authorization","")
         if not header.startswith("Bearer "):
@@ -325,8 +334,7 @@ class LoginRequest(BaseModel):
     username: str=Field(min_length=1,max_length=80)
     password: str=Field(min_length=1,max_length=256)
 
-@app.post("/auth/login")
-def sign_in(data: LoginRequest, request: Request):
+def throttle(request: Request):
     # Small local-demo rate limiter; production needs distributed protections.
     ip=request.client.host if request.client else "unknown"
     with LOGIN_LOCK:
@@ -337,6 +345,32 @@ def sign_in(data: LoginRequest, request: Request):
         if len(attempts)>=10:
             raise HTTPException(429,"Too many login attempts; retry in one minute")
         LOGIN_ATTEMPTS[ip]=attempts+[now_t]
+
+def self_registration_enabled():
+    return os.getenv("ALLOW_SELF_REGISTRATION","false").lower()=="true"
+
+class RegisterRequest(BaseModel):
+    username: str=Field(min_length=1,max_length=80,pattern=r"^[A-Za-z0-9._-]+$")
+    password: str=Field(min_length=12,max_length=256)
+    role: Literal["clinician","pharmacist","duty_manager","evaluator"]
+
+@app.get("/auth/config")
+def auth_config():
+    return {"self_registration":self_registration_enabled()}
+
+@app.post("/auth/register")
+def register(data: RegisterRequest, request: Request):
+    # Local demo only: anyone who can reach the server may pick any role.
+    if not self_registration_enabled():
+        raise HTTPException(403,"Self-registration is disabled; provision accounts with auth.py")
+    throttle(request)
+    if not auth.register(data.username,data.role,data.password):
+        raise HTTPException(409,"Username already exists")
+    return auth.login(data.username,data.password)
+
+@app.post("/auth/login")
+def sign_in(data: LoginRequest, request: Request):
+    throttle(request)
     result=auth.login(data.username,data.password)
     if not result:
         raise HTTPException(401,"Invalid credentials")

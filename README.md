@@ -6,7 +6,7 @@ Med-Guru assists clinical documentation, pharmacy request checks and shift cover
 
 ## Local setup
 
-Install Python 3.11+ and LM Studio. Load a compatible MedGemma model under Google's model terms, start the local server on port 1234, and copy .env.example to .env. Set LM_STUDIO_MODEL to the exact identifier from GET http://127.0.0.1:1234/v1/models.
+Install Python 3.11+ and LM Studio. Load a compatible MedGemma model under Google's model terms, start the local server on port 1234, and copy .env.example to .env. Set LM_STUDIO_MODEL to the exact identifier from GET http://127.0.0.1:1234/v1/models. On CPU-only machines, raise LM_STUDIO_TIMEOUT (seconds, default 120); a 4B model can take several minutes per review.
 
 ```sh
 python -m venv .venv
@@ -21,7 +21,7 @@ python auth.py demo-evaluator evaluator
 uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-Each account requires a separately entered 12+ character password. No default credentials. Open http://127.0.0.1:8000 and sign in. Browser bearer tokens are held in memory and expire after 8 hours; logout revokes them. Account provisioning/reset revokes all sessions for that username. Swagger at /docs documents endpoints; use the login response token in Authorization: Bearer for protected requests (curl or your API client).
+For local demos only, ALLOW_SELF_REGISTRATION=true shows a Create account button on the sign-in page; anyone who can reach the server can then create an account with any role, so leave it false (the default) on shared machines. Registration never overwrites an existing username. Each account requires a separately entered 12+ character password. No default credentials. Open http://127.0.0.1:8000 and sign in. Browser bearer tokens are held in memory and expire after 8 hours; logout revokes them. Account provisioning/reset revokes all sessions for that username. Swagger at /docs documents endpoints; use the login response token in Authorization: Bearer for protected requests (curl or your API client).
 
 Claude is disabled by default. Set ALLOW_CLAUDE_FALLBACK=true, ANTHROPIC_API_KEY and ANTHROPIC_MODEL only if needed. Each clinical request must separately opt in. It may incur charges. Never commit credentials, model weights or databases.
 

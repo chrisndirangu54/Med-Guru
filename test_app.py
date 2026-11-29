@@ -205,3 +205,31 @@ def test_evaluation_uses_supplied_observations():
         "unsupported_values":0,"missed_fields":1,"trust_rating":4})
     assert r.status_code==200
     assert raw.get("/evaluation/summary",headers=headers).json()["by_workflow"]["clinical"]["median_paired_reduction_percent"]==20
+
+def test_register_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("ALLOW_SELF_REGISTRATION", raising=False)
+    client = TestClient(app.app)
+    assert client.get("/auth/config").json() == {"self_registration": False}
+    r = client.post("/auth/register", json={"username":"new.user","role":"clinician","password":"long-enough-pass"})
+    assert r.status_code == 403
+
+def test_register_creates_account_and_never_overwrites(monkeypatch):
+    monkeypatch.setenv("ALLOW_SELF_REGISTRATION", "true")
+    app.LOGIN_ATTEMPTS.clear()
+    client = TestClient(app.app)
+    body = {"username":"new.user","role":"pharmacist","password":"long-enough-pass"}
+    r = client.post("/auth/register", json=body)
+    assert r.status_code == 200 and r.json()["role"] == "pharmacist" and r.json()["token"]
+    r = client.post("/auth/register", json={**body, "role":"duty_manager", "password":"another-long-pass"})
+    assert r.status_code == 409
+    assert app.auth.login("new.user", "long-enough-pass")["role"] == "pharmacist"
+    assert client.post("/auth/register", json={**body, "username":"short", "password":"tooshort"}).status_code == 422
+    assert client.post("/auth/register", json={**body, "username":"bad name!"}).status_code == 422
+    assert client.post("/auth/register", json={**body, "username":"x", "role":"admin"}).status_code == 422
+
+def test_strip_code_fence():
+    raw = '{"suggestions":[]}'
+    assert app.strip_code_fence(raw) == raw
+    assert app.strip_code_fence('```json\n' + raw + '\n```') == raw
+    assert app.strip_code_fence('```\n' + raw + '\n```') == raw
+    assert app.check_review(app.strip_code_fence('```json\n{"suggestions":[]}\n```'), "x") == []
